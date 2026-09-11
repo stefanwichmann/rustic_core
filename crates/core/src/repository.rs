@@ -22,8 +22,8 @@ use crate::{
     ReadSource, RepositoryBackends, RusticError,
     backend::{
         FileType, FindInBackend, ReadBackend, WriteBackend,
-        concurrent::{ConcurrencyBackend, ConcurrentWriteBackend},
         cache::{Cache, CachedBackend},
+        concurrent::{ConcurrencyBackend, ConcurrentWriteBackend},
         decrypt::{DecryptBackend, DecryptReadBackend, DecryptWriteBackend},
         hotcold::HotColdBackend,
         local_destination::LocalDestination,
@@ -252,16 +252,20 @@ impl Repository<()> {
 
         let concurrency = ConcurrencyManager::new(opts.concurrency);
         debug!("repository {}: {:?}", be.location(), opts.concurrency);
-        debug!("repository {}: Concurrency Limits {:?}, system: {}",
-               be.location(), concurrency.limits(), concurrency.available());
-                                 
+        debug!(
+            "repository {}: Concurrency Limits {:?}, system: {}",
+            be.location(),
+            concurrency.limits(),
+            concurrency.available()
+        );
+
         Ok(Self {
             name,
             be: Arc::new(ConcurrencyBackend::new(be, concurrency.clone())),
             be_hot: be_hot.and_then(|be| {
                 #[allow(trivial_casts)]
                 Some(Arc::new(ConcurrencyBackend::new(be, concurrency.clone()))
-                     as Arc<dyn ConcurrentWriteBackend>)
+                    as Arc<dyn ConcurrentWriteBackend>)
             }),
             be_cold: Arc::new(ConcurrencyBackend::new(be_cold, concurrency.clone())),
             opts: opts.clone(),

@@ -1,8 +1,8 @@
 use std::{
-    num::NonZeroU32,
+    num::{NonZero, NonZeroU32},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{JoinHandle, scope},
     time::{Duration, SystemTime},
@@ -21,6 +21,7 @@ use crate::{
         decrypt::{DecryptFullBackend, DecryptWriteBackend},
     },
     blob::{BlobId, BlobLocation, BlobLocations, BlobType},
+    concurrency::{ConcurrencyClass, ConcurrentIteratorExt},
     crypto::{CryptoKey, hasher::hash_reader},
     error::{ErrorKind, RusticError, RusticResult},
     index::{IndexEntry, indexer::SharedIndexer},
@@ -288,10 +289,22 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                     .filter(|(_, id)| !indexer.read().unwrap().has(id))
                     .filter(|(_, id)| !raw_packer.read().unwrap().has(id))
                     .readahead_set_up(scope, setup.as_ref())
-                    .parallel_map_set_up(scope, setup.as_ref(), |(data, id): (Bytes, BlobId)| {
-                        let (data, data_len, uncompressed_length) = be.process_data(&data)?;
-                        Ok((data, id, u64::from(data_len), uncompressed_length))
-                    })
+                    // Concurrency: We should be CPU bound, but also need to
+                    // meet the raw_packer write limit.  So use whichever is
+                    // larger, with a fallback to available parallelism for
+                    // CPU to match pre-concurrency behavior
+                    .concurrent_map_scoped(
+                        std::cmp::max(
+                            Some(be.concurrency().limit_or_available(ConcurrencyClass::Cpu)),
+                            be.concurrency().limit(ConcurrencyClass::Write),
+                        ),
+                        scope,
+                        setup.as_ref(),
+                        |(data, id): (Bytes, BlobId)| {
+                            let (data, data_len, uncompressed_length) = be.process_data(&data)?;
+                            Ok((data, id, u64::from(data_len), uncompressed_length))
+                        },
+                    )
                     .readahead_set_up(scope, setup.as_ref())
                     // check again if id is already contained
                     // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
@@ -476,6 +489,16 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// * `config` - The config file.
     /// * `total_size` - The total size of the pack file.
     fn new(be: BE, blob_type: BlobType, indexer: SharedIndexer<BE>, pack_sizer: PackSizer) -> Self {
+        // Write Concurrency: Actor threads (with a fallback to single thread
+        // pre-concurrency behavior).
+        //
+        // Note: Multiple actors may exceed this value together, but the
+        // concurrency limiter will meet the overall limit.
+        let par = be
+            .concurrency()
+            .limit_or(ConcurrencyClass::Write, NonZero::new(1).unwrap())
+            .get();
+
         let file_writer = Some(Actor::new(
             FileWriterHandle {
                 be: be.clone(),
@@ -483,7 +506,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
                 cacheable: blob_type.is_cacheable(),
             },
             1,
-            1,
+            par,
         ));
 
         Self {
@@ -827,6 +850,8 @@ pub(crate) struct FileWriterHandle<BE: DecryptWriteBackend> {
 impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
     // TODO: add documentation
     fn process(&self, load: (BytesList, PackId, IndexPack)) -> RusticResult<IndexPack> {
+        // Write Concurrency: Processing data heading for backend
+        let _guard = self.be.concurrency().acquire(ConcurrencyClass::Write);
         let (file, id, mut index) = load;
         index.id = id;
         self.be
@@ -865,29 +890,36 @@ impl Actor {
     fn new<BE: DecryptWriteBackend>(
         fwh: FileWriterHandle<BE>,
         queue_len: usize,
-        _par: usize,
+        par: usize,
     ) -> Self {
         let (tx, rx) = bounded(queue_len);
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
         let setup = thread_setup();
 
-        let thread = spawn(setup.clone(), move || {
-            // `readahead_set_up` keeps pulling items after the consumer below
-            // stops at an error, so without this every queued pack would
-            // still be written, each with the backend's full retries.
-            let failed = AtomicBool::new(false);
-            scope(|scope| {
-                let status = rx
+        let thread =
+            spawn(setup.clone(), move || {
+                // `readahead_set_up` keeps pulling items after the consumer below
+                // stops at an error, so without this every queued pack would
+                // still be written, each with the backend's full retries.
+                // It is the number of the first pack known to have failed: a pack
+                // before it is never skipped, so the failure itself is what the
+                // consumer, which sees the packs in order, stops at.
+                let failed = AtomicUsize::new(usize::MAX);
+                scope(|scope| {
+                    let status = rx
                     .into_iter()
                     .readahead_set_up(scope, setup.as_ref())
                     .map(|(file, index): (BytesList, IndexPack)| {
+                        // CPU Concurrency: hashing
+                        let _guard = fwh.be.concurrency().acquire(ConcurrencyClass::Cpu);
                         let id = hash_reader(file.clone().reader())
                             .expect("reading from memory cannot fail");
                         (file, PackId::from(id), index)
                     })
                     .readahead_set_up(scope, setup.as_ref())
-                    .map(|load| {
-                        if failed.load(Ordering::SeqCst) {
+                    .enumerate()
+                    .concurrent_map_scoped(NonZero::new(par), scope, setup.as_ref(), |(nr, load)| {
+                        if failed.load(Ordering::SeqCst) < nr {
                             return Err(RusticError::new(
                                 ErrorKind::Internal,
                                 "Skipped writing a pack after an earlier pack write failed.",
@@ -895,15 +927,16 @@ impl Actor {
                         }
                         let result = fwh.process(load);
                         if result.is_err() {
-                            failed.store(true, Ordering::SeqCst);
+                            _ = failed.fetch_min(nr, Ordering::SeqCst);
                         }
                         result
                     })
                     .readahead_set_up(scope, setup.as_ref())
                     .try_for_each(|index| fwh.index(index?));
-                _ = finish_tx.send(status);
+
+                    _ = finish_tx.send(status);
+                });
             });
-        });
 
         Self {
             sender: tx,
@@ -983,6 +1016,8 @@ where
 {
     /// The backend to read from.
     be_src: BE,
+    /// The backend to write to.
+    be_dst: BE,
     /// The packer to write to.
     packer: Packer<BE>,
     /// the blob type
@@ -1014,12 +1049,56 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
     ) -> RusticResult<Self> {
-        let packer = Packer::new(be_dst, blob_type, indexer, pack_sizer)?;
+        let packer = Packer::new(be_dst.clone(), blob_type, indexer, pack_sizer)?;
         Ok(Self {
             be_src,
+            be_dst,
             packer,
             blob_type,
         })
+    }
+
+    /// Copies blobs to the destination backend in parallel
+    ///
+    /// # Arguments
+    ///
+    /// * `pack_blobs` - The blobs to copy
+    /// * `copy_fn` - The function to use to copy each blob (executes in parallel)
+    ///
+    /// # Errors
+    ///
+    /// * Any error from copy_fn().
+    fn copy_dest_parallel<F>(&self, pack_blobs: &CopyPackBlobs, copy_fn: F) -> RusticResult<()>
+    where
+        F: Fn(BlobLocation, BlobId) -> RusticResult<()> + Sync,
+    {
+        // Write Concurrency: Use write limit to ensure we can feed the packer
+        // fast enough.  Fallback is no concurrency to match prior behavior.
+        //
+        // TODO Concurrency: If be_src and be_dst are different, their CPU
+        // limiters are independent, so depending on read/write limits it's
+        // possible to exceed either CPU limit.  Given the deduplication hit
+        // its probably unlikely for someone to want a write limit above
+        // either CPU limit though.
+        let threads = self
+            .be_dst
+            .concurrency()
+            .limit_or(ConcurrencyClass::Write, NonZero::new(1).unwrap());
+
+        let setup = thread_setup();
+        let _ = scope(|s| {
+            pack_blobs
+                .locations
+                .blobs
+                .iter()
+                .concurrent_map_scoped(Some(threads), s, setup.as_ref(), |(blob, blob_id)| {
+                    // Concurrency: raw packer will enforce the write concurrency
+                    copy_fn(*blob, *blob_id)
+                })
+                .collect::<RusticResult<Vec<_>>>()
+        })?;
+
+        Ok(())
     }
 
     /// Adds the blob to the packfile without any check
@@ -1035,16 +1114,18 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
     /// * If reading the blob from the backend fails
     pub fn copy_fast(&self, pack_blobs: CopyPackBlobs, p: &Progress) -> RusticResult<()> {
         let offset = pack_blobs.locations.offset;
-        let data = self.be_src.read_partial(
-            FileType::Pack,
-            &pack_blobs.pack_id,
-            self.blob_type.is_cacheable(),
-            offset,
-            pack_blobs.locations.length,
-        )?;
+        let data = {
+            let _guard = self.be_src.concurrency().acquire(ConcurrencyClass::Read);
+            self.be_src.read_partial(
+                FileType::Pack,
+                &pack_blobs.pack_id,
+                self.blob_type.is_cacheable(),
+                offset,
+                pack_blobs.locations.length,
+            )
+        }?;
 
-        // TODO: write in parallel
-        for (blob, blob_id) in pack_blobs.locations.blobs {
+        self.copy_dest_parallel(&pack_blobs, |blob, blob_id| {
             let slice = get_blob_slice(&data, offset, &blob, &blob_id, &pack_blobs.pack_id)?;
             self.packer
                 .add_raw(
@@ -1061,9 +1142,8 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
                         .attach_context("blob_id", blob_id.to_string())
                 })?;
             p.inc(blob.length.into());
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Adds the blob to the packfile
@@ -1079,16 +1159,18 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
     /// * If reading the blob from the backend fails
     pub fn copy(&self, pack_blobs: CopyPackBlobs, p: &Progress) -> RusticResult<()> {
         let offset = pack_blobs.locations.offset;
-        let read_data = self.be_src.read_partial(
-            FileType::Pack,
-            &pack_blobs.pack_id,
-            self.blob_type.is_cacheable(),
-            offset,
-            pack_blobs.locations.length,
-        )?;
+        let read_data = {
+            let _guard = self.be_src.concurrency().acquire(ConcurrencyClass::Read);
+            self.be_src.read_partial(
+                FileType::Pack,
+                &pack_blobs.pack_id,
+                self.blob_type.is_cacheable(),
+                offset,
+                pack_blobs.locations.length,
+            )
+        }?;
 
-        // TODO: write in parallel
-        for (blob, blob_id) in pack_blobs.locations.blobs {
+        self.copy_dest_parallel(&pack_blobs, |blob, blob_id| {
             let slice = get_blob_slice(&read_data, offset, &blob, &blob_id, &pack_blobs.pack_id)?;
             let data = self
                 .be_src
@@ -1103,9 +1185,8 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
                 )
             })?;
             p.inc(blob.length.into());
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Finalizes the repacker and returns the stats
@@ -1254,7 +1335,10 @@ mod tests {
         use super::*;
         use crate::{
             Id,
-            backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},
+            backend::{
+                ReadBackend, WriteBackend, concurrent::ConcurrentBackend, decrypt::DecryptBackend,
+            },
+            concurrency::ConcurrencyManager,
             crypto::{aespoly1305::Key, hasher::hash},
             index::indexer::Indexer,
         };
@@ -1266,6 +1350,7 @@ mod tests {
             fail_first_pack: bool,
             pack_writes_started: AtomicUsize,
             pack_writes_done: AtomicUsize,
+            concurrency: ConcurrencyManager,
         }
 
         impl ReadBackend for SlowPackBackend {
@@ -1322,6 +1407,12 @@ mod tests {
 
             fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
                 Ok(())
+            }
+        }
+
+        impl ConcurrentBackend for SlowPackBackend {
+            fn concurrency(&self) -> &ConcurrencyManager {
+                &self.concurrency
             }
         }
 

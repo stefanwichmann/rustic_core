@@ -49,7 +49,10 @@ impl CachedBackend {
     /// # Type Parameters
     ///
     /// * `BE` - The backend to cache.
-    pub fn new_cache(be: Arc<dyn ConcurrentWriteBackend>, cache: Cache) -> Arc<dyn ConcurrentWriteBackend> {
+    pub fn new_cache(
+        be: Arc<dyn ConcurrentWriteBackend>,
+        cache: Cache,
+    ) -> Arc<dyn ConcurrentWriteBackend> {
         let lock_pool = Arc::new(LockPool::new());
         Arc::new(Self {
             be,
