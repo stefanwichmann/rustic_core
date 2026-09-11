@@ -106,6 +106,11 @@ impl<BE: WriteBackend> ReadBackend for ConcurrencyBackend<BE> {
         let _guard = self.concurrency().acquire(ConcurrencyClass::Backend);
         self.be.warm_up(_tpe, _id)
     }
+
+    // local to the cache, so it takes no slot
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        self.be.forget_cached(tpe, id)
+    }
 }
 
 impl<BE: WriteBackend> WriteBackend for ConcurrencyBackend<BE> {
@@ -174,6 +179,10 @@ impl ReadBackend for Arc<dyn ConcurrentWriteBackend> {
 
     fn warm_up(&self, _tpe: FileType, _id: &Id) -> RusticResult<()> {
         self.deref().warm_up(_tpe, _id)
+    }
+
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        self.deref().forget_cached(tpe, id)
     }
 }
 

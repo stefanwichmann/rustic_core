@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    num::NonZero,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -27,14 +28,14 @@ use crate::{
         node::{Node, NodeType},
     },
     blob::{BlobId, BlobLocation, BlobLocations, DataId},
+    concurrency::ConcurrencyClass,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
-    thread_setup::{pool_builder, thread_setup},
 };
 
 pub(crate) mod constants {
-    /// The maximum number of reader threads to use for restoring.
+    /// The maximum number of reader threads to use for restoring if read concurrency is unlimited
     pub(crate) const MAX_READER_THREADS_NUM: usize = 20;
     /// The maximum number of blob writes queued at once. Beyond it, the task
     /// that decoded a blob writes it itself, so decoding cannot run ahead of
@@ -623,20 +624,7 @@ fn restore_contents<S: Open>(
         .coalesce(PackInfo::coalesce)
         .collect();
 
-    let threads = constants::MAX_READER_THREADS_NUM;
     let pending = &AtomicUsize::new(0);
-
-    let pool = pool_builder(thread_setup())
-        .num_threads(threads)
-        .build()
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to create the thread pool with `{num_threads}` threads. Please try again.",
-                err,
-            )
-            .attach_context("num_threads", threads.to_string())
-        })?;
 
     // the first error of the restore tasks; once it is set, the remaining tasks are skipped
     let result = Mutex::new(Ok(()));
@@ -648,130 +636,143 @@ fn restore_contents<S: Open>(
         }
     };
 
-    pool.in_place_scope(|s| {
-        for PackInfo {
-            pack_id,
-            from_file,
-            locations:
-                BlobLocations {
-                    offset,
-                    length,
-                    blobs,
-                },
-        } in packs
-        {
-            let p = &p;
+    // Read Concurrency: Fall back to older default if unlimited
+    repo.concurrency()
+        .pool(
+            "restore_contents",
+            repo.concurrency()
+                .limit(ConcurrencyClass::Read)
+                .or(NonZero::new(constants::MAX_READER_THREADS_NUM)),
+        )
+        .in_place_scope(|s| {
+            for PackInfo {
+                pack_id,
+                from_file,
+                locations:
+                    BlobLocations {
+                        offset,
+                        length,
+                        blobs,
+                    },
+            } in packs
+            {
+                let p = &p;
 
-            if !blobs.is_empty() {
-                s.spawn(move |s1| {
-                    if failed() {
-                        return;
-                    }
-                    let read_data = match &from_file {
-                        Some((file_idx, offset_file, length_file)) => {
-                            // read from existing file
-                            let path = &filenames[*file_idx];
-                            dest.read_at(path, *offset_file, (*length_file).into())
-                                .map_err(|err| {
-                                    dest_error("Failed to read from the file `{path}`.", path, err)
-                                })
-                        }
-                        None => {
-                            // read needed part of the pack
-                            be.read_partial(FileType::Pack, &pack_id, false, offset, length)
-                        }
-                    };
-                    let read_data = match read_data {
-                        Ok(read_data) => read_data,
-                        Err(err) => {
-                            fail(err);
+                if !blobs.is_empty() {
+                    s.spawn(move |s1| {
+                        if failed() {
                             return;
                         }
-                    };
-
-                    // save into needed files in parallel
-                    for (bl, (id, name_dests)) in blobs {
-                        let size = bl.data_length().into();
-                        let data = if from_file.is_some() {
-                            read_data.clone()
-                        } else {
-                            let start = usize::try_from(bl.offset - offset)
-                                .expect("convert from u32 to usize should not fail!");
-                            let end = usize::try_from(bl.offset + bl.length - offset)
-                                .expect("convert from u32 to usize should not fail!");
-                            match be
-                                .read_encrypted_from_partial(
-                                    &read_data[start..end],
-                                    bl.uncompressed_length,
-                                )
-                                .and_then(|data| {
-                                    BlobId::from(*id).verify(&data)?;
-                                    Ok(data)
-                                }) {
-                                Ok(data) => data,
-                                Err(err) => {
-                                    fail(err);
-                                    return;
-                                }
+                        let read_data = match &from_file {
+                            Some((file_idx, offset_file, length_file)) => {
+                                // read from existing file
+                                let path = &filenames[*file_idx];
+                                dest.read_at(path, *offset_file, (*length_file).into())
+                                    .map_err(|err| {
+                                        dest_error(
+                                            "Failed to read from the file `{path}`.",
+                                            path,
+                                            err,
+                                        )
+                                    })
+                            }
+                            None => {
+                                // read needed part of the pack
+                                be.read_partial(FileType::Pack, &pack_id, false, offset, length)
                             }
                         };
-                        let is_zero = holes.is_some() && data.iter().all(|&b| b == 0);
+                        let read_data = match read_data {
+                            Ok(read_data) => read_data,
+                            Err(err) => {
+                                fail(err);
+                                return;
+                            }
+                        };
 
-                        for (file_idx, start) in name_dests {
-                            let data = data.clone();
-                            let write = move || {
-                                if failed() {
-                                    return;
+                        // save into needed files in parallel
+                        for (bl, (id, name_dests)) in blobs {
+                            let size = bl.data_length().into();
+                            let data = if from_file.is_some() {
+                                read_data.clone()
+                            } else {
+                                let start = usize::try_from(bl.offset - offset)
+                                    .expect("convert from u32 to usize should not fail!");
+                                let end = usize::try_from(bl.offset + bl.length - offset)
+                                    .expect("convert from u32 to usize should not fail!");
+                                match be
+                                    .read_encrypted_from_partial(
+                                        &read_data[start..end],
+                                        bl.uncompressed_length,
+                                    )
+                                    .and_then(|data| {
+                                        BlobId::from(*id).verify(&data)?;
+                                        Ok(data)
+                                    }) {
+                                    Ok(data) => data,
+                                    Err(err) => {
+                                        fail(err);
+                                        return;
+                                    }
                                 }
-                                let path = &filenames[file_idx];
-                                // Allocate file if it is not yet allocated
-                                let mut sizes_guard = sizes.lock().unwrap();
-                                let filesize = sizes_guard[file_idx];
-                                if filesize > 0 {
-                                    if let Err(err) = dest.set_length(path, filesize) {
+                            };
+                            let is_zero = holes.is_some() && data.iter().all(|&b| b == 0);
+
+                            for (file_idx, start) in name_dests {
+                                let data = data.clone();
+                                let write = move || {
+                                    if failed() {
+                                        return;
+                                    }
+                                    let path = &filenames[file_idx];
+                                    // Allocate file if it is not yet allocated
+                                    let mut sizes_guard = sizes.lock().unwrap();
+                                    let filesize = sizes_guard[file_idx];
+                                    if filesize > 0 {
+                                        if let Err(err) = dest.set_length(path, filesize) {
+                                            fail(dest_error(
+                                                "Failed to set the length of the file `{path}`.",
+                                                path,
+                                                err,
+                                            ));
+                                            return;
+                                        }
+                                        sizes_guard[file_idx] = 0;
+                                    }
+                                    drop(sizes_guard);
+                                    let hole =
+                                        is_zero && holes.is_some_and(|holes| holes[file_idx]);
+                                    if !hole && let Err(err) = dest.write_at(path, start, &data) {
                                         fail(dest_error(
-                                            "Failed to set the length of the file `{path}`.",
+                                            "Failed to write to the file `{path}`.",
                                             path,
                                             err,
                                         ));
                                         return;
                                     }
-                                    sizes_guard[file_idx] = 0;
-                                }
-                                drop(sizes_guard);
-                                let hole = is_zero && holes.is_some_and(|holes| holes[file_idx]);
-                                if !hole && let Err(err) = dest.write_at(path, start, &data) {
-                                    fail(dest_error(
-                                        "Failed to write to the file `{path}`.",
-                                        path,
-                                        err,
-                                    ));
-                                    return;
-                                }
-                                p.inc(size);
-                            };
-                            // Queued while fewer than `MAX_PENDING_WRITES` are,
-                            // otherwise written here. Unbounded, decoding runs
-                            // far ahead of writing; on macOS the memory that
-                            // ties up made writes lose the first partial block
-                            // of a blob written beside its neighbour.
-                            if pending.fetch_add(1, AtomicOrdering::AcqRel)
-                                < constants::MAX_PENDING_WRITES
-                            {
-                                s1.spawn(move |_| {
-                                    write();
+                                    p.inc(size);
+                                };
+                                // Queued while fewer than `MAX_PENDING_WRITES` are,
+                                // otherwise written here. Unbounded, decoding runs
+                                // far ahead of writing; on macOS the memory that
+                                // ties up made writes lose the first partial block
+                                // of a blob written beside its neighbour.
+                                if pending.fetch_add(1, AtomicOrdering::AcqRel)
+                                    < constants::MAX_PENDING_WRITES
+                                {
+                                    s1.spawn(move |_| {
+                                        write();
+                                        _ = pending.fetch_sub(1, AtomicOrdering::AcqRel);
+                                    });
+                                } else {
                                     _ = pending.fetch_sub(1, AtomicOrdering::AcqRel);
-                                });
-                            } else {
-                                _ = pending.fetch_sub(1, AtomicOrdering::AcqRel);
-                                write();
+                                    write();
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
-        }
-    });
+        });
 
     p.finish();
 

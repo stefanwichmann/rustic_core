@@ -1551,8 +1551,17 @@ mod tests {
             }
         }
 
+        static UNLIMITED: std::sync::LazyLock<crate::concurrency::ConcurrencyManager> =
+            std::sync::LazyLock::new(crate::concurrency::ConcurrencyManager::default);
+
         #[derive(Debug)]
         struct Discarding;
+
+        impl crate::backend::concurrent::ConcurrentBackend for Discarding {
+            fn concurrency(&self) -> &crate::concurrency::ConcurrencyManager {
+                &UNLIMITED
+            }
+        }
 
         impl ReadBackend for Discarding {
             fn location(&self) -> String {
