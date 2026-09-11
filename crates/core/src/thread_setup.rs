@@ -29,7 +29,7 @@ use std::{
     thread::{JoinHandle, Scope, ScopedJoinHandle},
 };
 
-use pariter::{IteratorExt, ParallelMap, Readahead};
+use pariter::{IteratorExt, ParallelMap, ParallelMapBuilder, Readahead};
 #[allow(clippy::disallowed_types)]
 use rayon::ThreadPoolBuilder;
 
@@ -194,11 +194,30 @@ pub(crate) trait SetUpIteratorExt: Iterator + Sized {
         iter.readahead_scoped(scope)
     }
 
-    /// `parallel_map_scoped`, each worker of which runs `setup` before its
-    /// first item; until then it only waits for one. The thread that pulls
-    /// from the returned iterator runs the stages before it.
+    /// [`Self::parallel_map_threads_set_up`] with as many workers as the
+    /// machine has cores, which is `pariter`'s own default.
     fn parallel_map_set_up<'env, 'scope, F, O>(
         self,
+        scope: &'scope Scope<'scope, 'env>,
+        setup: Option<&ThreadSetup>,
+        f: F,
+    ) -> ParallelMap<Self, O>
+    where
+        F: FnMut(Self::Item) -> O + Clone + Send + 'env,
+        Self::Item: Send + 'env,
+        O: Send + 'env,
+    {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        self.parallel_map_threads_set_up(threads, scope, setup, f)
+    }
+
+    /// `parallel_map_scoped` with `threads` workers, each of which runs
+    /// `setup` before its first item; until then it only waits for one. The
+    /// thread that pulls from the returned iterator runs the stages before
+    /// it.
+    fn parallel_map_threads_set_up<'env, 'scope, F, O>(
+        self,
+        threads: usize,
         scope: &'scope Scope<'scope, 'env>,
         setup: Option<&ThreadSetup>,
         f: F,
@@ -211,11 +230,13 @@ pub(crate) trait SetUpIteratorExt: Iterator + Sized {
         let mut setup = setup.cloned();
         let mut f = f;
         #[allow(clippy::disallowed_methods)]
-        self.parallel_map_scoped(scope, move |item| {
-            // each worker calls a copy of its own, so this runs once on each
-            run(setup.take().as_ref());
-            f(item)
-        })
+        ParallelMapBuilder::new(self)
+            .threads(threads)
+            .with_scoped(scope, move |item| {
+                // each worker calls a copy of its own, so this runs once on each
+                run(setup.take().as_ref());
+                f(item)
+            })
     }
 }
 

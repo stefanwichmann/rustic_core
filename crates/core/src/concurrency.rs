@@ -30,9 +30,11 @@ use std::time::Duration;
 
 use derive_setters::Setters;
 use log::{trace, warn};
-use pariter::{ParallelMap, ParallelMapBuilder};
-use rayon::{Scope as RayonScope, ThreadPool, ThreadPoolBuilder};
+use pariter::ParallelMap;
+use rayon::{Scope as RayonScope, ThreadPool};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::thread_setup::{SetUpIteratorExt, ThreadSetup, pool_builder, thread_setup};
 
 /// A single concurrency limit (number of threads)
 pub type ConcurrencyLimit = NonZero<usize>;
@@ -555,7 +557,7 @@ impl ConcurrencyPool {
         let name = name.into();
         let pool = match size {
             None => None,
-            Some(threads) => ThreadPoolBuilder::new()
+            Some(threads) => pool_builder(thread_setup())
                 .num_threads(threads.into())
                 .build()
                 .map_err(|_err| {
@@ -682,40 +684,6 @@ pub trait ConcurrentIteratorExt {
         }
     }
 
-    /// Create a parallel iterator for concurrent use.  Defaults to available
-    /// parallelism if no limit is specified.  A limit of 1 will use a regular
-    /// [`Map`] iterator in the calling thread, while multiple threads use
-    /// [`ParallelMap`](https://docs.rs/pariter/latest/pariter/struct.ParallelMap.html).
-    #[allow(dead_code)]
-    fn concurrent_map<F, O>(
-        self,
-        limit: Option<ConcurrencyLimit>,
-        f: F,
-    ) -> ConcurrentMapIterator<Self, F, O>
-    where
-        Self: Sized + Iterator,
-        Self::Item: Send + 'static,
-        F: FnMut(Self::Item) -> O,
-        F: Send + Clone + 'static,
-        O: Send + 'static,
-    {
-        let threads = limit
-            .map(|l| l.get())
-            .unwrap_or(available_parallelism().map(|l| l.get()).unwrap_or(1));
-
-        let iter = if threads == 1 {
-            ConcurrentMapIterator::Single(self.map(f))
-        } else {
-            ConcurrentMapIterator::Parallel(
-                threads,
-                ParallelMapBuilder::new(self).threads(threads).with(f),
-            )
-        };
-
-        trace!("New concurrent iterator: {:?}", iter);
-        iter
-    }
-
     /// Create a scoped parallel iterator for concurrent use.  Defaults to
     /// available parallelism if no limit is specified.  A limit of 1 will use
     /// a regular [`Map`] iterator in the calling thread, while multiple threads use
@@ -724,6 +692,7 @@ pub trait ConcurrentIteratorExt {
         self,
         limit: Option<ConcurrencyLimit>,
         scope: &'scope Scope<'scope, 'env>,
+        setup: Option<&ThreadSetup>,
         f: F,
     ) -> ConcurrentMapIterator<Self, F, O>
     where
@@ -742,9 +711,7 @@ pub trait ConcurrentIteratorExt {
         } else {
             ConcurrentMapIterator::Parallel(
                 threads,
-                ParallelMapBuilder::new(self)
-                    .threads(threads)
-                    .with_scoped(scope, f),
+                self.parallel_map_threads_set_up(threads, scope, setup, f),
             )
         };
 
@@ -1281,17 +1248,13 @@ mod tests {
         let single = NonZero::new(1);
         let iter = (0..1).into_iter();
 
-        let map = iter.clone().concurrent_map(parallel, |_| {});
-        assert_matches!(map, ConcurrentMapIterator::Parallel(10, _));
-
-        let map = iter.clone().concurrent_map(single, |_| {});
-        assert_matches!(map, ConcurrentMapIterator::Single(_));
-
         scope(|s| {
-            let map = iter.clone().concurrent_map_scoped(parallel, s, |_| {});
+            let map = iter
+                .clone()
+                .concurrent_map_scoped(parallel, s, None, |_| {});
             assert_matches!(map, ConcurrentMapIterator::Parallel(10, _));
 
-            let map = iter.clone().concurrent_map_scoped(single, s, |_| {});
+            let map = iter.clone().concurrent_map_scoped(single, s, None, |_| {});
             assert_matches!(map, ConcurrentMapIterator::Single(_));
         });
     }

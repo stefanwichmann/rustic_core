@@ -1,6 +1,7 @@
 //! Module for backend related functionality.
 pub(crate) mod cache;
 pub(crate) mod childstdout;
+pub(crate) mod concurrent;
 pub(crate) mod decrypt;
 pub(crate) mod dry_run;
 pub(crate) mod hotcold;
@@ -9,7 +10,6 @@ pub(crate) mod local_destination;
 pub(crate) mod node;
 pub(crate) mod stdin;
 pub(crate) mod warm_up;
-pub(crate) mod concurrent;
 
 use std::{io::Read, ops::Deref, path::PathBuf, sync::Arc};
 
@@ -18,7 +18,10 @@ use enum_map::Enum;
 use log::trace;
 
 #[cfg(test)]
-use {mockall::mock, crate::{concurrency::ConcurrencyManager, backend::concurrent::ConcurrentBackend}};
+use {
+    crate::{backend::concurrent::ConcurrentBackend, concurrency::ConcurrencyManager},
+    mockall::mock,
+};
 
 use serde_derive::{Deserialize, Serialize};
 
@@ -502,7 +505,6 @@ impl std::fmt::Debug for dyn WriteBackend {
         write!(f, "WriteBackend{{{}}}", self.location())
     }
 }
-
 
 /// Information about an entry to be able to open it.
 ///
