@@ -711,7 +711,7 @@ pub trait ConcurrentIteratorExt {
         } else {
             ConcurrentMapIterator::Parallel(
                 threads,
-                self.parallel_map_threads_set_up(threads, scope, setup, f),
+                self.parallel_map_set_up(threads, scope, setup, f),
             )
         };
 
