@@ -34,7 +34,9 @@ default = ["opendal", "rest", "rclone", "tls-rustls"]
 cli = ["merge", "clap"]
 merge = ["dep:conflate"]
 clap = ["dep:clap"]
-opendal = [
+# The OpenDAL backend itself, with no service: each service is its own
+# feature of `opendal`, so a build that needs one service links only that one.
+opendal-backend = [
   "reqwest",
   "dep:opendal",
   "dep:opendal-http-transport-reqwest",
@@ -43,6 +45,39 @@ opendal = [
   "dep:typed-path",
   "tokio/rt-multi-thread",
 ]
+# Every service the OpenDAL backend offered before the split but sftp, which
+# does not build on Windows (apache/incubator-opendal#2963) and a feature
+# cannot enable per target: `opendal-sftp` adds it.
+opendal = [
+  "opendal-backend",
+  "opendal?/services-b2",
+  "opendal?/services-ftp",
+  "opendal?/services-swift",
+  "opendal?/services-azblob",
+  "opendal?/services-azdls",
+  "opendal?/services-cos",
+  "opendal?/services-fs",
+  "opendal?/services-dropbox",
+  "opendal?/services-gdrive",
+  "opendal?/services-gcs",
+  "opendal?/services-ghac",
+  "opendal?/services-http",
+  "opendal?/services-ipmfs",
+  "opendal?/services-memory",
+  "opendal?/services-obs",
+  "opendal?/services-onedrive",
+  "opendal?/services-oss",
+  "opendal?/services-pcloud",
+  "opendal?/services-s3",
+  "opendal?/services-webdav",
+  "opendal?/services-webhdfs",
+  "opendal?/services-azfile",
+  "opendal?/services-yandex-disk",
+]
+# The sftp service, which does not build on Windows.
+opendal-sftp = ["opendal-backend", "opendal?/services-sftp"]
+# The OpenDAL backend with the S3 service alone.
+opendal-s3 = ["opendal-backend", "opendal?/services-s3"]
 reqwest = ["dep:reqwest"]
 rest = [
   "reqwest",
@@ -122,17 +157,13 @@ bytesize = "2.3.1"
 # features instead of this crate's default (which is rustls).
 opendal-http-transport-reqwest = { version = "0.60.0", optional = true, default-features = false }
 
-[target.'cfg(not(windows))'.dependencies]
-# opendal backend
-# - sftp is not supported on windows, see https://github.com/apache/incubator-opendal/issues/2963
-opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
+# opendal backend: its services are chosen by the features above (see above
+# for `default-features = false`)
+opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "layers-throttle"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # local backend
 backon = "1.6.0"
-
-# opendal backend (see above for `default-features = false`)
-opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
