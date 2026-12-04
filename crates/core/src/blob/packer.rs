@@ -218,6 +218,9 @@ pub struct Packer<BE: DecryptWriteBackend> {
     sender: Sender<(Bytes, BlobId)>,
     /// The receiver to receive the status from the raw packer.
     finish: Receiver<RusticResult<PackerStats>>,
+    /// Set by `finalize`, so a packer dropped without it, after an error,
+    /// does not save its unfinished pack.
+    finalizing: Arc<AtomicBool>,
     thread: Arc<JoinedOnDrop>,
 }
 
@@ -268,6 +271,8 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         let (finish_tx, finish_rx) = bounded::<RusticResult<PackerStats>>(0);
         let raw_packer_handle = raw_packer.clone();
         let indexer_handle = indexer.clone();
+        let finalizing = Arc::new(AtomicBool::new(false));
+        let finalizing_handle = finalizing.clone();
 
         let thread = std::thread::spawn(move || {
             scope(|scope| {
@@ -297,7 +302,13 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                             .unwrap()
                             .add_raw(data.into(), &id, data_len, ul)
                     })
-                    .and_then(|()| raw_packer.write().unwrap().finalize());
+                    .and_then(|()| {
+                        if finalizing.load(Ordering::SeqCst) {
+                            raw_packer.write().unwrap().finalize()
+                        } else {
+                            Ok(PackerStats::default())
+                        }
+                    });
                 _ = finish_tx.send(status);
             });
         });
@@ -308,6 +319,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
             blob_type,
             sender: tx,
             finish: finish_rx,
+            finalizing: finalizing_handle,
             thread: Arc::new(JoinedOnDrop(Some(thread))),
         })
     }
@@ -373,6 +385,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
     ///
     /// * If the channel could not be dropped
     pub fn finalize(self) -> RusticResult<PackerStats> {
+        self.finalizing.store(true, Ordering::SeqCst);
         // cancel channel
         drop(self.sender);
         // wait for items in channel to be processed
@@ -1347,6 +1360,22 @@ mod tests {
             }
 
             assert!(packer.finalize().is_err());
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_packer_dropped_without_finalize_does_not_save_its_unfinished_pack() {
+            let backend = Arc::new(SlowPackBackend::default());
+            let packer = packer_on(&backend);
+            let data = Bytes::from(vec![0; 100]);
+            _ = packer.add(data.clone(), BlobId::from(hash(&data)));
+
+            drop(packer);
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 0);
+
+            let packer = packer_on(&backend);
+            _ = packer.add(data.clone(), BlobId::from(hash(&data)));
+            _ = packer.finalize().unwrap();
             assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 1);
         }
 
