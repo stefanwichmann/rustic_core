@@ -1403,7 +1403,7 @@ mod tests {
             // until one has moved through and its pack write started
             for seed in 0.. {
                 add_blob_filling_a_pack(&packer, seed);
-                thread::sleep(Duration::from_millis(10));
+                sleep(Duration::from_millis(10));
                 if backend.pack_writes_started.load(Ordering::SeqCst) > 0 {
                     break;
                 }
