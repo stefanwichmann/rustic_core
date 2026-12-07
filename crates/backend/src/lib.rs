@@ -61,8 +61,10 @@ pub mod local;
 /// Utility functions for the backend.
 pub mod util;
 
+/// The HTTP client the REST and `OpenDAL` backends share, for a caller that
+/// sends a request of its own beside them under the same options.
 #[cfg(feature = "reqwest")]
-pub(crate) mod reqwest;
+pub mod reqwest;
 
 /// `OpenDAL` backend for Rustic.
 #[cfg(feature = "opendal-backend")]
