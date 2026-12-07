@@ -67,6 +67,14 @@ fn get_tls_client_cert(value: &str) -> RusticResult<reqwest::Identity> {
     })
 }
 
+/// Builds the HTTP client a backend uses from its `options`: `timeout`,
+/// `http-read-timeout`, `http-connect-timeout`, `http-cacert`,
+/// `http-tls-client-cert`, `http-insecure-tls` and `http-referer`. Any other
+/// option is ignored.
+///
+/// # Errors
+///
+/// If an option's value cannot be parsed or a certificate cannot be read.
 pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
