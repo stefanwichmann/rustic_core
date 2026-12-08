@@ -29,7 +29,7 @@ use rustic_core::{
     repofile::{Node, NodeType},
 };
 
-use crate::reqwest::reqwest_client;
+use crate::reqwest::{build_client, reqwest_client_builder};
 
 mod constants {
     /// Default number of retries
@@ -169,7 +169,12 @@ impl OpenDALBackend {
             .map(|t| Throttle::from_str(t))
             .transpose()?;
 
-        let client = reqwest_client(&options)?;
+        // A signed request is never redirected: the signature covers the host,
+        // and reqwest drops `Authorization` on another host but not a session
+        // token in `x-amz-security-token`.
+        let client = build_client(
+            reqwest_client_builder(&options)?.redirect(reqwest::redirect::Policy::none()),
+        )?;
         let http_transport = HttpTransporter::new(ReqwestTransport::new(client));
         let operation_context = OperationContext::new().with_http_transport(http_transport);
 

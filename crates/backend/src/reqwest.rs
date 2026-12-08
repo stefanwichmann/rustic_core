@@ -100,19 +100,22 @@ fn tls_client_cert_needs_rustls(option: &str) -> Box<RusticError> {
     .attach_context("option", option)
 }
 
-/// Builds the HTTP client a backend uses from its `options`: `timeout`,
-/// `http-read-timeout`, `http-connect-timeout`, `http-cacert`,
-/// `http-tls-client-cert`, `http-insecure-tls` and `http-referer`. Any other
-/// option is ignored.
+/// Builds the HTTP client a backend uses from its `options`; see
+/// [`reqwest_client_builder`].
 ///
 /// # Errors
 ///
-/// If an option's value cannot be parsed or a certificate cannot be read.
+/// If an option's value cannot be parsed, a certificate cannot be read or
+/// the client cannot be built.
 pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
     build_client(reqwest_client_builder(options)?)
 }
 
 /// Builds `builder`'s client.
+///
+/// # Errors
+///
+/// If the client cannot be built.
 pub(crate) fn build_client(builder: ClientBuilder) -> RusticResult<Client> {
     builder.build().map_err(|err| {
         RusticError::with_source(ErrorKind::Backend, "Failed to build HTTP client", err)
@@ -120,9 +123,15 @@ pub(crate) fn build_client(builder: ClientBuilder) -> RusticResult<Client> {
 }
 
 /// Configures the HTTP client a backend uses from its `options`.
-pub(crate) fn reqwest_client_builder(
-    options: &BTreeMap<String, String>,
-) -> RusticResult<ClientBuilder> {
+///
+/// It reads `timeout`, `http-read-timeout`, `http-connect-timeout`,
+/// `http-cacert`, `http-tls-client-cert`, `http-insecure-tls` and
+/// `http-referer`, and ignores any other option.
+///
+/// # Errors
+///
+/// If an option's value cannot be parsed or a certificate cannot be read.
+pub fn reqwest_client_builder(options: &BTreeMap<String, String>) -> RusticResult<ClientBuilder> {
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
