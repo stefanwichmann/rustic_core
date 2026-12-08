@@ -50,6 +50,10 @@ opendal-backend = [
 # cannot enable per target: `opendal-sftp` adds it.
 opendal = [
   "opendal-backend",
+  "opendal-throttle",
+  "opendal?/auto-register-services",
+  "opendal?/auto-simulate",
+  "opendal?/layers-timeout",
   "opendal?/services-b2",
   "opendal?/services-ftp",
   "opendal?/services-swift",
@@ -74,6 +78,9 @@ opendal = [
   "opendal?/services-azfile",
   "opendal?/services-yandex-disk",
 ]
+# The `throttle` option, which pulls a rate limiter; without it the option is
+# refused.
+opendal-throttle = ["opendal-backend", "opendal?/layers-throttle"]
 # The sftp service, which does not build on Windows.
 opendal-sftp = ["opendal-backend", "opendal?/services-sftp"]
 # The OpenDAL backend with the S3 service alone.
@@ -157,9 +164,14 @@ bytesize = "2.3.1"
 # features instead of this crate's default (which is rustls).
 opendal-http-transport-reqwest = { version = "0.60.0", optional = true, default-features = false }
 
-# opendal backend: its services are chosen by the features above (see above
-# for `default-features = false`)
-opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "layers-throttle"], optional = true }
+# opendal backend: its services are chosen by the features above
+# Without OpenDAL's defaults, so a build links the layers the backend uses:
+# no process constructor registering services (a caller runs
+# `opendal::init_default_registry`), no default transport (the backend passes
+# its own client), no timeout layer (the client bounds requests). Since
+# 0.60 a request is signed only with a crypto provider a feature binds,
+# which the defaults bound: `reqsign-rustcrypto` binds RustCrypto's.
+opendal = { version = "0.60.0", default-features = false, features = ["blocking", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "reqsign-rustcrypto"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # local backend

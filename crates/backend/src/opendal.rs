@@ -14,7 +14,7 @@ use opendal::{
     Entry, HttpTransporter, Metadata, OperationContext,
     blocking::{Operator, StdReader},
     layers::{
-        ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer, ThrottleLayer,
+        ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer,
     },
     options::{ListOptions, ReadOptions},
 };
@@ -202,7 +202,17 @@ impl OpenDALBackend {
             );
 
         if let Some(Throttle { bandwidth, burst }) = throttle {
-            operator = operator.layer(ThrottleLayer::new(bandwidth, burst));
+            #[cfg(feature = "opendal-throttle")]
+            {
+                operator = operator.layer(opendal::layers::ThrottleLayer::new(bandwidth, burst));
+            }
+            #[cfg(not(feature = "opendal-throttle"))]
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "The option `throttle` ({bandwidth}, {burst}) needs the feature `opendal-throttle`.",
+            )
+            .attach_context("bandwidth", bandwidth.to_string())
+            .attach_context("burst", burst.to_string()));
         }
 
         if let Some(connections) = connections {
