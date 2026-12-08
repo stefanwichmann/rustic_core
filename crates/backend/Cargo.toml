@@ -50,6 +50,8 @@ opendal-backend = [
 # cannot enable per target: `opendal-sftp` adds it.
 opendal = [
   "opendal-backend",
+  "opendal-throttle",
+  "opendal?/default",
   "opendal?/services-b2",
   "opendal?/services-ftp",
   "opendal?/services-swift",
@@ -74,6 +76,9 @@ opendal = [
   "opendal?/services-azfile",
   "opendal?/services-yandex-disk",
 ]
+# The `throttle` option, which pulls a rate limiter; without it the option is
+# refused.
+opendal-throttle = ["opendal-backend", "opendal?/layers-throttle"]
 # The sftp service, which does not build on Windows.
 opendal-sftp = ["opendal-backend", "opendal?/services-sftp"]
 # The OpenDAL backend with the S3 service alone.
@@ -137,7 +142,11 @@ bytesize = "2.3.1"
 opendal-http-transport-reqwest = { version = "0.59.5", optional = true }
 
 # opendal backend: its services are chosen by the features above
-opendal = { version = "0.59.5", features = ["blocking", "layers-throttle"], optional = true }
+# Without OpenDAL's defaults, so a build links the layers the backend uses:
+# no process constructor registering services (a caller runs
+# `opendal::init_default_registry`), no default transport (the backend passes
+# its own client), no timeout layer (the client bounds requests).
+opendal = { version = "0.59.5", default-features = false, features = ["blocking", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry"], optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
