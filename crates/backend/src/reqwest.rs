@@ -67,15 +67,38 @@ fn get_tls_client_cert(value: &str) -> RusticResult<reqwest::Identity> {
     })
 }
 
-/// Builds the HTTP client a backend uses from its `options`: `timeout`,
-/// `http-read-timeout`, `http-connect-timeout`, `http-cacert`,
-/// `http-tls-client-cert`, `http-insecure-tls` and `http-referer`. Any other
-/// option is ignored.
+/// Builds the HTTP client a backend uses from its `options`; see
+/// [`reqwest_client_builder`].
+///
+/// # Errors
+///
+/// If an option's value cannot be parsed, a certificate cannot be read or
+/// the client cannot be built.
+pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    build_client(reqwest_client_builder(options)?)
+}
+
+/// Builds `builder`'s client.
+///
+/// # Errors
+///
+/// If the client cannot be built.
+pub(crate) fn build_client(builder: ClientBuilder) -> RusticResult<Client> {
+    builder.build().map_err(|err| {
+        RusticError::with_source(ErrorKind::Backend, "Failed to build HTTP client", err)
+    })
+}
+
+/// Configures the HTTP client a backend uses from its `options`.
+///
+/// It reads `timeout`, `http-read-timeout`, `http-connect-timeout`,
+/// `http-cacert`, `http-tls-client-cert`, `http-insecure-tls` and
+/// `http-referer`, and ignores any other option.
 ///
 /// # Errors
 ///
 /// If an option's value cannot be parsed or a certificate cannot be read.
-pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+pub fn reqwest_client_builder(options: &BTreeMap<String, String>) -> RusticResult<ClientBuilder> {
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
@@ -155,9 +178,5 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
         }
     }
 
-    let client = client_builder.timeout(timeout).build().map_err(|err| {
-        RusticError::with_source(ErrorKind::Backend, "Failed to build HTTP client", err)
-    })?;
-
-    Ok(client)
+    Ok(client_builder.timeout(timeout))
 }
