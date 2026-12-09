@@ -553,6 +553,7 @@ impl<S> Repository<S> {
             .then(|| Cache::new(config.id, self.opts.cache_dir.clone()).ok())
             .flatten();
 
+        let be_uncached = self.be.clone();
         if let Some(cache) = &cache {
             self.be = CachedBackend::new_cache(self.be.clone(), cache.clone());
             info!("using cache at {}", cache.location());
@@ -566,6 +567,7 @@ impl<S> Repository<S> {
 
         let open = OpenStatus {
             cache,
+            be_uncached,
             dbe,
             config,
             key_id,
@@ -735,6 +737,11 @@ impl<S: Open> Repository<S> {
 
     pub(crate) fn cache(&self) -> Option<&Cache> {
         self.status.open_status().cache.as_ref()
+    }
+
+    /// The backend without the cache, so a read reaches the repository itself.
+    pub(crate) fn be_uncached(&self) -> &Arc<dyn WriteBackend> {
+        &self.status.open_status().be_uncached
     }
 
     /// Get the [`KeyId`] of the key used to open the repository
