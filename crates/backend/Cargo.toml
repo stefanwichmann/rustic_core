@@ -112,7 +112,7 @@ log = { workspace = true }
 # other dependencies
 bytes = { workspace = true }
 derive_setters = "0.1.9"
-jiff = { version = "0.2.46", features = ["std"] }
+jiff = { version = "1", features = ["std"] }
 strum = { version = "0.28.0", features = ["derive"] }
 
 # general / backend choosing
@@ -152,14 +152,16 @@ semver = { version = "1.0.27", optional = true }
 # opendal backend
 bytesize = "2.3.1"
 http = { version = "1", optional = true }
-opendal-http-transport-reqwest = { version = "0.59.5", optional = true }
+opendal-http-transport-reqwest = { version = "0.60.0", optional = true }
 
 # opendal backend: its services are chosen by the features above
 # Without OpenDAL's defaults, so a build links the layers the backend uses:
 # no process constructor registering services (a caller runs
 # `opendal::init_default_registry`), no default transport (the backend passes
-# its own client), no timeout layer (the client bounds requests).
-opendal = { version = "0.59.5", default-features = false, features = ["blocking", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry"], optional = true }
+# its own client), no timeout layer (the client bounds requests). Since
+# 0.60 a request is signed only with a crypto provider a feature binds,
+# which the defaults bound: `reqsign-rustcrypto` binds RustCrypto's.
+opendal = { version = "0.60.0", default-features = false, features = ["blocking", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "reqsign-rustcrypto"], optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
