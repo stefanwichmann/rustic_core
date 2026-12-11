@@ -213,3 +213,42 @@ fn test_sparse_restore_writes_zeros_over_an_existing_file(
     }
     Ok(())
 }
+
+/// A restore over entries that already match their snapshot sets none of their metadata again, so
+/// their change time, which a backup compares, stays as it was; an entry whose mode or
+/// modification time differs still gets the snapshot's.
+#[cfg(unix)]
+#[rstest]
+fn test_restore_leaves_matching_metadata_unset(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    let repo = backup_hello(set_up_repo?)?;
+    let restore_dir = tempdir()?;
+    restore_into(&repo, "latest:test", restore_dir.path())?;
+    let file = restore_dir.path().join("a.txt");
+    let changed = |path: &std::path::Path| -> Result<(i64, i64)> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok((meta.ctime(), meta.ctime_nsec()))
+    };
+    let before = (changed(&file)?, changed(restore_dir.path())?);
+    std::thread::sleep(Duration::from_millis(20));
+
+    restore_into(&repo, "latest:test", restore_dir.path())?;
+    assert_eq!((changed(&file)?, changed(restore_dir.path())?), before);
+
+    let mode = fs::metadata(&file)?.permissions().mode() & 0o7777;
+    let mtime = fs::metadata(&file)?.modified()?;
+    fs::set_permissions(
+        &file,
+        fs::Permissions::from_mode(if mode == 0o600 { 0o640 } else { 0o600 }),
+    )?;
+    fs::File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+    restore_into(&repo, "latest:test", restore_dir.path())?;
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o7777, mode);
+    assert_eq!(fs::metadata(&file)?.modified()?, mtime);
+    Ok(())
+}

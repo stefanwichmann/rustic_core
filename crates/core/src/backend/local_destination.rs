@@ -6,6 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     num::TryFromIntError,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use bytes::Bytes;
@@ -318,6 +319,14 @@ impl LocalDestination {
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         if let Some(mtime) = meta.mtime {
+            // Setting the times sets the change time, which a backup compares, so an entry whose
+            // modification time already matches is left as it is, its access time included.
+            if fs::symlink_metadata(&filename)
+                .and_then(|found| found.modified())
+                .is_ok_and(|found| found == SystemTime::from(mtime))
+            {
+                return Ok(());
+            }
             let atime = meta.atime.unwrap_or(mtime);
             set_symlink_file_times(
                 filename,
@@ -381,6 +390,9 @@ impl LocalDestination {
         // use gid from group if valid, else from saved gid (if saved)
         let gid = group.or_else(|| meta.gid.map(Gid::from_raw));
 
+        if owned_by(&filename, uid, gid) {
+            return Ok(());
+        }
         fchownat(AT_FDCWD, &filename, uid, gid, AtFlags::AT_SYMLINK_NOFOLLOW)
             .map_err(LocalDestinationErrorKind::FromErrnoError)?;
         Ok(())
@@ -429,6 +441,9 @@ impl LocalDestination {
         let uid = meta.uid.map(Uid::from_raw);
         let gid = meta.gid.map(Gid::from_raw);
 
+        if owned_by(&filename, uid, gid) {
+            return Ok(());
+        }
         fchownat(AT_FDCWD, &filename, uid, gid, AtFlags::AT_SYMLINK_NOFOLLOW)
             .map_err(LocalDestinationErrorKind::FromErrnoError)?;
         Ok(())
@@ -479,13 +494,16 @@ impl LocalDestination {
         let filename = self.path(item)?;
 
         if let Some(mode) = node.meta.mode {
-            if fs::symlink_metadata(&filename)
-                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?
-                .is_symlink()
-            {
+            let found = fs::symlink_metadata(&filename)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+            if found.is_symlink() {
                 return Err(LocalDestinationErrorKind::SymlinkInPlaceOfNode(filename));
             }
             let mode = map_mode_from_go(mode);
+            // As for the times: a mode that already matches is not set again.
+            if found.permissions().mode() & 0o7777 == mode & 0o7777 {
+                return Ok(());
+            }
             fs::set_permissions(filename, fs::Permissions::from_mode(mode))
                 .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
         }
@@ -900,6 +918,17 @@ impl LocalDestination {
     }
 }
 
+#[cfg(not(windows))]
+/// Whether the entry at `filename` already has the owner `uid` and group `gid`, an absent one
+/// counting as matching. Setting them again would set the entry's change time.
+fn owned_by(filename: &Path, uid: Option<Uid>, gid: Option<Gid>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(filename).is_ok_and(|found| {
+        uid.is_none_or(|uid| uid.as_raw() == found.uid())
+            && gid.is_none_or(|gid| gid.as_raw() == found.gid())
+    })
+}
+
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
 ///
 /// # Arguments
@@ -910,6 +939,7 @@ impl LocalDestination {
 /// # Errors
 ///
 /// * If `filename` could not be inspected, removed or linked.
+#[cfg(not(windows))]
 fn link_over_existing(source: &Path, filename: &Path) -> std::io::Result<()> {
     match fs::hard_link(source, filename) {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
