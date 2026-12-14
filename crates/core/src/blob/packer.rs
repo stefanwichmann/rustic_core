@@ -13,7 +13,6 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use integer_sqrt::IntegerSquareRoot;
 use jiff::Timestamp;
 use log::warn;
-use pariter::IteratorExt;
 
 use crate::{
     Progress,
@@ -31,6 +30,7 @@ use crate::{
         packfile::{PackHeaderLength, PackHeaderRef, PackId},
         snapshotfile::SnapshotSummary,
     },
+    thread_setup::{SetUpIteratorExt, spawn, thread_setup},
 };
 
 /// [`PackerErrorKind`] describes the errors that can be returned for a Packer
@@ -270,8 +270,9 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         let indexer_handle = indexer.clone();
         let finalizing = Arc::new(AtomicBool::new(false));
         let finalizing_handle = finalizing.clone();
+        let setup = thread_setup();
 
-        let thread = std::thread::spawn(move || {
+        let thread = spawn(setup.clone(), move || {
             // set once the channel closes; the pipeline below hands on the
             // blobs it still holds only after that
             let closed = AtomicBool::new(false);
@@ -282,16 +283,16 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                         closed.store(true, Ordering::SeqCst);
                         None
                     }))
-                    .readahead_scoped(scope)
+                    .readahead_set_up(scope, setup.as_ref())
                     // early check if id is already contained
                     .filter(|(_, id)| !indexer.read().unwrap().has(id))
                     .filter(|(_, id)| !raw_packer.read().unwrap().has(id))
-                    .readahead_scoped(scope)
-                    .parallel_map_scoped(scope, |(data, id): (Bytes, BlobId)| {
+                    .readahead_set_up(scope, setup.as_ref())
+                    .parallel_map_set_up(scope, setup.as_ref(), |(data, id): (Bytes, BlobId)| {
                         let (data, data_len, uncompressed_length) = be.process_data(&data)?;
                         Ok((data, id, u64::from(data_len), uncompressed_length))
                     })
-                    .readahead_scoped(scope)
+                    .readahead_set_up(scope, setup.as_ref())
                     // check again if id is already contained
                     // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
                     .filter(|res| {
@@ -868,22 +869,23 @@ impl Actor {
     ) -> Self {
         let (tx, rx) = bounded(queue_len);
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
+        let setup = thread_setup();
 
-        let thread = std::thread::spawn(move || {
-            // `readahead_scoped` keeps pulling items after the consumer below
+        let thread = spawn(setup.clone(), move || {
+            // `readahead_set_up` keeps pulling items after the consumer below
             // stops at an error, so without this every queued pack would
             // still be written, each with the backend's full retries.
             let failed = AtomicBool::new(false);
             scope(|scope| {
                 let status = rx
                     .into_iter()
-                    .readahead_scoped(scope)
+                    .readahead_set_up(scope, setup.as_ref())
                     .map(|(file, index): (BytesList, IndexPack)| {
                         let id = hash_reader(file.clone().reader())
                             .expect("reading from memory cannot fail");
                         (file, PackId::from(id), index)
                     })
-                    .readahead_scoped(scope)
+                    .readahead_set_up(scope, setup.as_ref())
                     .map(|load| {
                         if failed.load(Ordering::SeqCst) {
                             return Err(RusticError::new(
@@ -897,7 +899,7 @@ impl Actor {
                         }
                         result
                     })
-                    .readahead_scoped(scope)
+                    .readahead_set_up(scope, setup.as_ref())
                     .try_for_each(|index| fwh.index(index?));
                 _ = finish_tx.send(status);
             });
@@ -1416,6 +1418,125 @@ mod tests {
                 backend.pack_writes_started.load(Ordering::SeqCst)
             );
             assert!(backend.pack_writes_done.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    mod thread_setup {
+        use std::{
+            cell::Cell,
+            sync::Mutex,
+            thread::{self, ThreadId},
+        };
+
+        use super::*;
+        use crate::{
+            Id,
+            backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},
+            crypto::hasher::hash,
+            index::indexer::Indexer,
+            thread_setup::{ThreadSetup, set_thread_setup_hook},
+        };
+
+        thread_local! { static TAG: Cell<Option<u32>> = const { Cell::new(None) }; }
+
+        /// Each encryption's thread and that thread's tag.
+        static ENCRYPTED_ON: Mutex<Vec<(ThreadId, Option<u32>)>> = Mutex::new(Vec::new());
+
+        /// A key that encrypts nothing and notes where it was asked to.
+        #[derive(Clone, Copy, Debug)]
+        struct NotingKey;
+
+        impl CryptoKey for NotingKey {
+            fn decrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+                Ok(data.to_vec())
+            }
+
+            fn encrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+                ENCRYPTED_ON
+                    .lock()
+                    .unwrap()
+                    .push((thread::current().id(), TAG.get()));
+                Ok(data.to_vec())
+            }
+        }
+
+        #[derive(Debug)]
+        struct Discarding;
+
+        impl ReadBackend for Discarding {
+            fn location(&self) -> String {
+                "discarding".to_string()
+            }
+
+            fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+                Ok(Vec::new())
+            }
+
+            fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+
+            fn read_partial(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _offset: u32,
+                _length: u32,
+            ) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+
+            fn warmup_path(&self, _tpe: FileType, id: &Id) -> String {
+                id.to_hex().to_string()
+            }
+        }
+
+        impl WriteBackend for Discarding {
+            fn write_bytes(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _content: BytesList,
+            ) -> RusticResult<()> {
+                Ok(())
+            }
+
+            fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn a_packer_encrypts_on_threads_that_ran_the_setup_and_not_on_its_caller() {
+            set_thread_setup_hook(|| {
+                let tag = TAG.get()?;
+                let setup: ThreadSetup = Arc::new(move || TAG.set(Some(tag)));
+                Some(setup)
+            });
+            TAG.set(Some(9));
+            let be = DecryptBackend::new(Arc::new(Discarding), NotingKey);
+            let indexer = Indexer::new(be.clone()).into_shared();
+            let packer = Packer::new(be, BlobType::Data, indexer, PackSizer::fixed(4000)).unwrap();
+            for seed in 0..32_u8 {
+                let data = Bytes::from(vec![seed; 1000]);
+                let id = BlobId::from(hash(&data));
+                packer.add(data, id).unwrap();
+            }
+            _ = packer.finalize().unwrap();
+
+            let me = thread::current().id();
+            let encrypted_on = ENCRYPTED_ON.lock().unwrap().clone();
+            // the blobs on the packer's workers, the pack headers on its thread
+            assert!(encrypted_on.len() > 32);
+            assert!(
+                encrypted_on
+                    .iter()
+                    .all(|(thread, tag)| *thread != me && *tag == Some(9)),
+                "{encrypted_on:?}"
+            );
+            assert_eq!(TAG.get(), Some(9));
         }
     }
 }
