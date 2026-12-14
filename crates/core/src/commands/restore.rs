@@ -17,7 +17,6 @@ use std::{
 };
 
 use itertools::Itertools;
-use rayon::ThreadPoolBuilder;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
@@ -31,6 +30,7 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
+    thread_setup::{pool_builder, thread_setup},
 };
 
 pub(crate) mod constants {
@@ -626,7 +626,7 @@ fn restore_contents<S: Open>(
     let threads = constants::MAX_READER_THREADS_NUM;
     let pending = &AtomicUsize::new(0);
 
-    let pool = ThreadPoolBuilder::new()
+    let pool = pool_builder(thread_setup())
         .num_threads(threads)
         .build()
         .map_err(|err| {
