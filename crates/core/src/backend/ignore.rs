@@ -58,6 +58,10 @@ pub struct LocalSource {
     builder: WalkBuilder,
     /// The save options to use.
     save_opts: LocalSourceSaveOptions,
+    /// The marker files of `exclude_if_present`.
+    exclude_if_present: Vec<String>,
+    /// The attribute names of `exclude_if_xattr`.
+    exclude_if_xattr: Vec<OsString>,
 }
 
 #[serde_as]
@@ -173,47 +177,93 @@ impl LocalSource {
             }
         }
 
-        let needs_entry_filter = !exclude_if_present.is_empty() || !exclude_if_xattr.is_empty();
+        let mut source = Self {
+            builder: walk_builder,
+            save_opts,
+            exclude_if_present,
+            exclude_if_xattr,
+        };
+        source.set_entry_filter(None);
+        Ok(source)
+    }
+}
 
-        if needs_entry_filter {
-            _ = walk_builder.filter_entry(move |entry| {
-                // exclude-if-present: skip directories containing a marker file
-                if !exclude_if_present.is_empty()
-                    && let Some(tpe) = entry.file_type()
-                    && tpe.is_dir()
-                    && exclude_if_present
-                        .iter()
-                        .any(|file| entry.path().join(file).exists())
-                {
+impl LocalSource {
+    /// Adds `filter` to the walk: an entry it returns `false` for is left
+    /// out, and a directory with everything below it, unread. The walk asks
+    /// it only about an entry `exclude_if_present` and `exclude_if_xattr`
+    /// keep, and never about a backup path itself, which no filter leaves
+    /// out. An application uses it to leave out entries by a rule of its
+    /// own, and to learn which entries that rule left out. A second call
+    /// replaces the filter the first added.
+    #[must_use]
+    pub fn with_entry_filter(
+        mut self,
+        filter: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.set_entry_filter(Some(Box::new(filter)));
+        self
+    }
+
+    /// Sets the walk's entry filter: `exclude_if_present`'s and
+    /// `exclude_if_xattr`'s, then `extra`, or none when nothing filters.
+    fn set_entry_filter(&mut self, extra: Option<EntryFilter>) {
+        if self.exclude_if_present.is_empty() && self.exclude_if_xattr.is_empty() && extra.is_none()
+        {
+            return;
+        }
+        let exclude_if_present = self.exclude_if_present.clone();
+        let exclude_if_xattr = self.exclude_if_xattr.clone();
+        _ = self.builder.filter_entry(move |entry| {
+            kept(entry, &exclude_if_present, &exclude_if_xattr)
+                && extra.as_ref().is_none_or(|extra| extra(entry))
+        });
+    }
+}
+
+/// An application's own entry filter, see [`LocalSource::with_entry_filter`].
+type EntryFilter = Box<dyn Fn(&ignore::DirEntry) -> bool + Send + Sync>;
+
+/// Whether `entry` is kept by `exclude_if_present`, which leaves out a
+/// directory holding one of its marker files, and by `exclude_if_xattr`,
+/// which leaves out an entry carrying one of its attributes.
+fn kept(
+    entry: &ignore::DirEntry,
+    exclude_if_present: &[String],
+    exclude_if_xattr: &[OsString],
+) -> bool {
+    // exclude-if-present: skip directories containing a marker file
+    if !exclude_if_present.is_empty()
+        && let Some(tpe) = entry.file_type()
+        && tpe.is_dir()
+        && exclude_if_present
+            .iter()
+            .any(|file| entry.path().join(file).exists())
+    {
+        return false;
+    }
+
+    // exclude-if-xattr: skip entries that have a matching xattr
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    if xattr::SUPPORTED_PLATFORM && !exclude_if_xattr.is_empty() {
+        match xattr::list(entry.path()) {
+            Ok(mut attrs) => {
+                if attrs.any(|attr| exclude_if_xattr.contains(&attr)) {
                     return false;
                 }
-
-                // exclude-if-xattr: skip entries that have a matching xattr
-                #[cfg(not(any(windows, target_os = "openbsd")))]
-                if xattr::SUPPORTED_PLATFORM && !exclude_if_xattr.is_empty() {
-                    match xattr::list(entry.path()) {
-                        Ok(mut attrs) => {
-                            if attrs.any(|attr| exclude_if_xattr.contains(&attr)) {
-                                return false;
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                "Error reading xattrs for {}, not excluding: {err}",
-                                entry.path().display()
-                            );
-                        }
-                    }
-                }
-
-                true
-            });
+            }
+            Err(err) => {
+                warn!(
+                    "Error reading xattrs for {}, not excluding: {err}",
+                    entry.path().display()
+                );
+            }
         }
-
-        let builder = walk_builder;
-
-        Ok(Self { builder, save_opts })
     }
+    #[cfg(any(windows, target_os = "openbsd"))]
+    let _ = exclude_if_xattr;
+
+    true
 }
 
 #[derive(Debug)]
@@ -372,6 +422,88 @@ impl Iterator for LocalSourceWalker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths `source`'s walk yields.
+    fn walked(source: &LocalSource) -> Vec<PathBuf> {
+        source.entries().map(|entry| entry.unwrap().path).collect()
+    }
+
+    #[test]
+    fn an_entry_filter_leaves_out_a_folder_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        let folder = dir.path().join("b");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside"), b"inside").unwrap();
+        std::fs::write(dir.path().join("c"), b"c").unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = LocalSource::new(
+            LocalSourceSaveOptions::default(),
+            &Excludes::default(),
+            &LocalSourceFilterOptions::default(),
+            &[dir.path()],
+        )
+        .unwrap()
+        .with_entry_filter({
+            let asked = asked.clone();
+            let folder = folder.clone();
+            move |entry| {
+                asked.lock().unwrap().push(entry.path().to_path_buf());
+                entry.path() != folder
+            }
+        });
+
+        let walked = walked(&source);
+
+        assert!(
+            !walked.iter().any(|path| path.starts_with(&folder)),
+            "{walked:?}"
+        );
+        assert!(
+            walked.contains(&dir.path().join("a")) && walked.contains(&dir.path().join("c")),
+            "{walked:?}"
+        );
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            *asked,
+            [dir.path().join("a"), folder, dir.path().join("c")],
+            "asked about each entry below the backup path, and nothing inside the folder it left out"
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    #[test]
+    fn an_entry_filter_is_asked_only_about_what_exclude_if_xattr_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marked, kept) = (dir.path().join("marked"), dir.path().join("kept"));
+        std::fs::write(&marked, b"marked").unwrap();
+        std::fs::write(&kept, b"kept").unwrap();
+        xattr::set(&marked, "user.rustic.skip", b"1").unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = LocalSource::new(
+            LocalSourceSaveOptions::default(),
+            &Excludes::default(),
+            &LocalSourceFilterOptions::default()
+                .exclude_if_xattr(vec!["user.rustic.skip".to_string()]),
+            &[dir.path()],
+        )
+        .unwrap()
+        .with_entry_filter({
+            let asked = asked.clone();
+            move |entry| {
+                asked.lock().unwrap().push(entry.path().to_path_buf());
+                true
+            }
+        });
+
+        let walked = walked(&source);
+
+        assert!(
+            !walked.contains(&marked) && walked.contains(&kept),
+            "{walked:?}"
+        );
+        assert_eq!(*asked.lock().unwrap(), [kept]);
+    }
 
     #[test]
     fn an_entry_removed_after_its_listing_names_its_listed_type() {
