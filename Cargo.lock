@@ -4034,6 +4034,7 @@ dependencies = [
  "rustic_core",
  "semver",
  "serde",
+ "serde_json",
  "strum",
  "thiserror",
  "tokio",

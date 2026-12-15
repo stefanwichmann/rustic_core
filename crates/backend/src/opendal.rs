@@ -13,9 +13,7 @@ use log::{error, trace, warn};
 use opendal::{
     Entry, HttpTransporter, Metadata, OperationContext,
     blocking::{Operator, StdReader},
-    layers::{
-        ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer,
-    },
+    layers::{ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer},
     options::{ListOptions, ReadOptions},
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
@@ -29,6 +27,8 @@ use rustic_core::{
     repofile::{Node, NodeType},
 };
 
+#[cfg(feature = "opendal-dropbox")]
+use crate::dropbox::{DropboxSession, SignedTransport};
 use crate::{
     reqwest::{build_client, reqwest_client_builder},
     wrong_region::RegionCheckedTransport,
@@ -43,6 +43,21 @@ mod constants {
 #[derive(Clone, Debug)]
 pub struct OpenDALBackend {
     operator: Operator,
+}
+
+/// The scheme a repository path names: what is before its first `:`.
+fn scheme_of(path: &str) -> &str {
+    path.split(':').next().unwrap_or(path)
+}
+
+/// The client `options` describe, as `OpenDAL`'s HTTP transport.
+fn reqwest_transport(options: &BTreeMap<String, String>) -> RusticResult<ReqwestTransport> {
+    // A signed request is never redirected: the signature covers the host,
+    // and reqwest drops `Authorization` on another host but not a session
+    // token in `x-amz-security-token`.
+    let client =
+        build_client(reqwest_client_builder(options)?.redirect(reqwest::redirect::Policy::none()))?;
+    Ok(ReqwestTransport::new(client))
 }
 
 fn runtime() -> &'static Runtime {
@@ -141,6 +156,58 @@ impl OpenDALBackend {
     ///
     /// A new `OpenDAL` backend.
     pub fn new(path: impl AsRef<str>, options: BTreeMap<String, String>) -> RusticResult<Self> {
+        let path = path.as_ref();
+        let transport = reqwest_transport(&options)?;
+        let http_transport = if scheme_of(path) == "s3" {
+            HttpTransporter::new(RegionCheckedTransport(transport))
+        } else {
+            HttpTransporter::new(transport)
+        };
+        Self::with_http_transport(path, options, http_transport)
+    }
+
+    /// Create a new openDAL backend on Dropbox, whose requests `session`
+    /// signs.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The sign-in, which backends of one account may share.
+    /// * `options` - Additional options, as for [`OpenDALBackend::new`]; of
+    ///   Dropbox's own only `root` is read.
+    ///
+    /// # Errors
+    ///
+    /// * If an option's value cannot be parsed or the client cannot be built.
+    #[cfg(feature = "opendal-dropbox")]
+    pub fn dropbox(
+        session: Arc<DropboxSession>,
+        options: BTreeMap<String, String>,
+    ) -> RusticResult<Self> {
+        let transport = reqwest_transport(&options)?;
+        Self::dropbox_over(transport, session, options)
+    }
+
+    /// The Dropbox backend over any HTTP transport.
+    #[cfg(feature = "opendal-dropbox")]
+    fn dropbox_over(
+        transport: impl opendal::HttpTransport,
+        session: Arc<DropboxSession>,
+        mut options: BTreeMap<String, String>,
+    ) -> RusticResult<Self> {
+        for option in ["refresh_token", "client_id", "client_secret"] {
+            _ = options.remove(option);
+        }
+        // `OpenDAL` requires a token, which the transport replaces.
+        _ = options.insert("access_token".to_string(), "set-by-the-session".to_string());
+        let transport = HttpTransporter::new(SignedTransport::new(transport, session));
+        Self::with_http_transport("dropbox", options, transport)
+    }
+
+    fn with_http_transport(
+        path: &str,
+        options: BTreeMap<String, String>,
+        http_transport: HttpTransporter,
+    ) -> RusticResult<Self> {
         let max_retries = match options.get("retry").map(String::as_str) {
             Some("false" | "off") => 0,
             None | Some("default") => constants::DEFAULT_RETRY,
@@ -172,24 +239,7 @@ impl OpenDALBackend {
             .map(|t| Throttle::from_str(t))
             .transpose()?;
 
-        // A signed request is never redirected: the signature covers the host,
-        // and reqwest drops `Authorization` on another host but not a session
-        // token in `x-amz-security-token`.
-        let client = build_client(
-            reqwest_client_builder(&options)?.redirect(reqwest::redirect::Policy::none()),
-        )?;
-        let scheme = path
-            .as_ref()
-            .split(':')
-            .next()
-            .unwrap_or_else(|| path.as_ref());
-
-        let transport = ReqwestTransport::new(client);
-        let http_transport = if scheme == "s3" {
-            HttpTransporter::new(RegionCheckedTransport(transport))
-        } else {
-            HttpTransporter::new(transport)
-        };
+        let scheme = scheme_of(path);
         let operation_context = OperationContext::new().with_http_transport(http_transport);
 
         let mut operator = opendal::Operator::via_iter(scheme, options)
@@ -199,7 +249,7 @@ impl OpenDALBackend {
                     "Creating Operator from path `{path}` failed. Please check the given schema and options.",
                     err,
                 )
-                .attach_context("path", path.as_ref().to_string())
+                .attach_context("path", path.to_string())
                 .attach_context("schema", scheme.to_string())
             })?.with_context(operation_context)
             .layer(
@@ -234,7 +284,7 @@ impl OpenDALBackend {
                 "Creating blocking Operator from path `{path}` failed.",
                 err,
             )
-            .attach_context("path", path.as_ref().to_string())
+            .attach_context("path", path.to_string())
         })?;
 
         Ok(Self { operator })
