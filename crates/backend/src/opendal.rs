@@ -29,7 +29,10 @@ use rustic_core::{
     repofile::{Node, NodeType},
 };
 
-use crate::reqwest::{build_client, reqwest_client_builder};
+use crate::{
+    reqwest::{build_client, reqwest_client_builder},
+    wrong_region::RegionCheckedTransport,
+};
 
 mod constants {
     /// Default number of retries
@@ -175,14 +178,19 @@ impl OpenDALBackend {
         let client = build_client(
             reqwest_client_builder(&options)?.redirect(reqwest::redirect::Policy::none()),
         )?;
-        let http_transport = HttpTransporter::new(ReqwestTransport::new(client));
-        let operation_context = OperationContext::new().with_http_transport(http_transport);
-
         let scheme = path
             .as_ref()
             .split(':')
             .next()
             .unwrap_or_else(|| path.as_ref());
+
+        let transport = ReqwestTransport::new(client);
+        let http_transport = if scheme == "s3" {
+            HttpTransporter::new(RegionCheckedTransport(transport))
+        } else {
+            HttpTransporter::new(transport)
+        };
+        let operation_context = OperationContext::new().with_http_transport(http_transport);
 
         let mut operator = opendal::Operator::via_iter(scheme, options)
             .map_err(|err| {
