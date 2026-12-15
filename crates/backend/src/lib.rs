@@ -70,6 +70,10 @@ pub mod reqwest;
 #[cfg(feature = "opendal-backend")]
 pub mod opendal;
 
+/// The typed refusal of an S3 request signed for the wrong region.
+#[cfg(feature = "opendal-backend")]
+pub mod wrong_region;
+
 /// `Rclone` backend for Rustic.
 #[cfg(feature = "rclone")]
 pub mod rclone;
