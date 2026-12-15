@@ -608,6 +608,12 @@ impl WriteBackend for OpenDALBackend {
                     .attach_context("type", tpe.to_string())
                 )?;
         }
+        // Dropbox creates a file's folders as it is uploaded, and serializes an
+        // account's writes: 256 folders at once are refused as too many write
+        // operations for longer than the retries last.
+        if self.operator.info().scheme() == "dropbox" {
+            return Ok(());
+        }
         // creating 256 dirs can be slow on remote backends, hence we parallelize it.
         (0u8..=255)
             .into_par_iter()
@@ -797,6 +803,26 @@ mod tests {
 
         _ = OpenDALBackend::new(test.path, test.options)?;
         Ok(())
+    }
+
+    /// Dropbox refuses 256 folders created at once, and needs none of them.
+    #[cfg(feature = "opendal-dropbox")]
+    #[test]
+    fn a_dropbox_repository_is_created_without_the_pack_folders() {
+        use crate::dropbox::tests::{FakeDropbox, session};
+
+        opendal::init_default_registry();
+        let dropbox = FakeDropbox::new();
+        let options = BTreeMap::from([("root".to_string(), "/repo".to_string())]);
+        let backend = OpenDALBackend::dropbox_over(dropbox.clone(), session(), options).unwrap();
+        backend.create().unwrap();
+        let requests = dropbox.requests();
+        assert!(requests.iter().any(|(_, body)| body.contains("/repo/data")));
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, body)| body.contains("/repo/data/0"))
+        );
     }
 
     /// Test `warmup_path` includes root prefix when root is configured
