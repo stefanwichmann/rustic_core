@@ -70,6 +70,10 @@ pub mod reqwest;
 #[cfg(feature = "opendal-backend")]
 pub mod opendal;
 
+/// The sign-in of a Dropbox backend, and its typed refusals.
+#[cfg(feature = "opendal-dropbox")]
+pub mod dropbox;
+
 /// The typed refusal of an S3 request signed for the wrong region.
 #[cfg(feature = "opendal-backend")]
 pub mod wrong_region;
