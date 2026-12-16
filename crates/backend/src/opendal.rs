@@ -31,7 +31,7 @@ use rustic_core::{
 use crate::dropbox::{DropboxSession, SignedTransport};
 use crate::{
     reqwest::{build_client, reqwest_client_builder},
-    wrong_region::RegionCheckedTransport,
+    wrong_region::{Addressed, RegionCheckedTransport},
 };
 
 mod constants {
@@ -159,7 +159,15 @@ impl OpenDALBackend {
         let path = path.as_ref();
         let transport = reqwest_transport(&options)?;
         let http_transport = if scheme_of(path) == "s3" {
-            HttpTransporter::new(RegionCheckedTransport(transport))
+            HttpTransporter::new(RegionCheckedTransport {
+                inner: transport,
+                addressed: Addressed {
+                    bucket: options.get("bucket").cloned().unwrap_or_default(),
+                    virtual_host_style: options
+                        .get("enable_virtual_host_style")
+                        .is_some_and(|value| value == "true"),
+                },
+            })
         } else {
             HttpTransporter::new(transport)
         };
