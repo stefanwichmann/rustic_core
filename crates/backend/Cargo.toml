@@ -103,6 +103,8 @@ rclone = ["rest", "dep:semver"]
 # `rclone`).  Enable exactly one of these.
 tls-rustls = [
   "reqwest",
+  "dep:rustls",
+  "dep:rustls-platform-verifier",
   "reqwest/rustls",
   "opendal?/http-transport-reqwest-rustls",
   "opendal-http-transport-reqwest?/rustls",
@@ -156,6 +158,10 @@ walkdir = "2.5.0"
 
 # reqwest
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream"], optional = true }
+# the verifier that takes one server's own certificate; the versions and the
+# crypto provider are the ones reqwest uses
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 # rest and opendal backends
 futures-util = { version = "0.3.34", default-features = false, optional = true }
