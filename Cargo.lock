@@ -4032,6 +4032,8 @@ dependencies = [
  "reqwest",
  "rstest",
  "rustic_core",
+ "rustls",
+ "rustls-platform-verifier",
  "semver",
  "serde",
  "serde_json",

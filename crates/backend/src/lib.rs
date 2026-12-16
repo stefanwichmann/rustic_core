@@ -66,6 +66,10 @@ pub mod util;
 #[cfg(feature = "reqwest")]
 pub mod reqwest;
 
+/// The TLS verification that takes a server's own certificate.
+#[cfg(feature = "reqwest")]
+mod server_cert;
+
 /// `OpenDAL` backend for Rustic.
 #[cfg(feature = "opendal-backend")]
 pub mod opendal;

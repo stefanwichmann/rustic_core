@@ -88,7 +88,7 @@ opendal-s3 = ["opendal-backend", "opendal?/services-s3"]
 # The OpenDAL backend with the Dropbox service alone, and the session that
 # signs its requests.
 opendal-dropbox = ["opendal-backend", "opendal?/services-dropbox", "dep:serde_json", "tokio/sync"]
-reqwest = ["dep:reqwest"]
+reqwest = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
 rest = [
   "reqwest",
   "dep:backon",
@@ -134,6 +134,10 @@ walkdir = "2.5.0"
 
 # reqwest
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls", "stream"], optional = true }
+# the verifier that takes one server's own certificate; the versions and the
+# crypto provider are the ones reqwest uses
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 # rest and opendal backends
 futures-util = { version = "0.3.34", default-features = false, optional = true }

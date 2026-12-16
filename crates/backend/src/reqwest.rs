@@ -55,6 +55,20 @@ fn get_cacert(value: &str) -> RusticResult<reqwest::Certificate> {
     })
 }
 
+/// The TLS configuration that takes the certificate in the file `value`, see
+/// [`crate::server_cert`].
+fn get_server_cert_tls(value: &str) -> RusticResult<rustls::ClientConfig> {
+    let buf = read_file_contents("server-cert", value)?;
+    crate::server_cert::client_config(&buf).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InvalidInput,
+            "Cannot use server-cert `{value}`",
+            err,
+        )
+        .attach_context("value", value)
+    })
+}
+
 fn get_tls_client_cert(value: &str) -> RusticResult<reqwest::Identity> {
     let buf = read_file_contents("tls-client-cert", value)?;
     reqwest::Identity::from_pem(&buf).map_err(|err| {
@@ -92,12 +106,19 @@ pub(crate) fn build_client(builder: ClientBuilder) -> RusticResult<Client> {
 /// Configures the HTTP client a backend uses from its `options`.
 ///
 /// It reads `timeout`, `http-read-timeout`, `http-connect-timeout`,
-/// `http-cacert`, `http-tls-client-cert`, `http-insecure-tls` and
-/// `http-referer`, and ignores any other option.
+/// `http-cacert`, `http-server-cert`, `http-tls-client-cert`,
+/// `http-insecure-tls` and `http-referer`, and ignores any other option.
+///
+/// `http-server-cert` names a PEM file with one certificate the server may
+/// present besides those `http-cacert` would admit: that exact certificate is
+/// taken whatever its validity period, its dates and its key usages are, as
+/// long as it names the host. It replaces the client's TLS configuration, so
+/// it cannot be combined with the other three TLS options.
 ///
 /// # Errors
 ///
-/// If an option's value cannot be parsed or a certificate cannot be read.
+/// If an option's value cannot be parsed, a certificate cannot be read, or
+/// `http-server-cert` is combined with another TLS option.
 pub fn reqwest_client_builder(options: &BTreeMap<String, String>) -> RusticResult<ClientBuilder> {
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
@@ -106,6 +127,18 @@ pub fn reqwest_client_builder(options: &BTreeMap<String, String>) -> RusticResul
     let mut timeout = constants::DEFAULT_TIMEOUT;
 
     let mut client_builder = ClientBuilder::new().default_headers(headers);
+
+    if options.contains_key("http-server-cert")
+        && let Some(other) = ["http-cacert", "http-tls-client-cert", "http-insecure-tls"]
+            .into_iter()
+            .find(|other| options.contains_key(*other))
+    {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "The option `http-server-cert` cannot be combined with `{option}`.",
+        )
+        .attach_context("option", other));
+    }
 
     for (option, value) in options {
         if option == "timeout" {
@@ -159,6 +192,8 @@ pub fn reqwest_client_builder(options: &BTreeMap<String, String>) -> RusticResul
             }
         } else if option == "http-cacert" {
             client_builder = client_builder.add_root_certificate(get_cacert(value)?);
+        } else if option == "http-server-cert" {
+            client_builder = client_builder.tls_backend_preconfigured(get_server_cert_tls(value)?);
         } else if option == "http-tls-client-cert" {
             client_builder = client_builder.identity(get_tls_client_cert(value)?);
         } else if option == "http-insecure-tls" {
