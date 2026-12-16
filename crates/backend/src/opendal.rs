@@ -619,7 +619,11 @@ impl WriteBackend for OpenDALBackend {
         // Dropbox creates a file's folders as it is uploaded, and serializes an
         // account's writes: 256 folders at once are refused as too many write
         // operations for longer than the retries last.
-        if self.operator.info().scheme() == "dropbox" {
+        //
+        // S3 has no folders: each would be an empty object nobody reads, and a
+        // service that closes the connection after every answer loses one of the
+        // 256 now and then.
+        if matches!(self.operator.info().scheme(), "dropbox" | "s3") {
             return Ok(());
         }
         // creating 256 dirs can be slow on remote backends, hence we parallelize it.
@@ -830,6 +834,61 @@ mod tests {
             !requests
                 .iter()
                 .any(|(_, body)| body.contains("/repo/data/0"))
+        );
+    }
+
+    /// S3 has no folders, so an upload needs none of the 256.
+    #[cfg(feature = "opendal-s3")]
+    #[test]
+    fn an_s3_repository_is_created_without_the_pack_folders() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::{Arc, Mutex},
+            thread,
+        };
+
+        opendal::init_default_registry();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        // Ends with the test's process; every request it gets has no body.
+        _ = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                seen.lock().unwrap().push(request);
+                _ = (&stream).write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let options = [
+            ("endpoint", endpoint.as_str()),
+            ("bucket", "bucket"),
+            ("root", "/repo"),
+            ("region", "us-east-1"),
+            ("access_key_id", "id"),
+            ("secret_access_key", "secret"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let backend = OpenDALBackend::new("s3", BTreeMap::from(options)).unwrap();
+        backend.create().unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("PUT /bucket/repo/data/ ")),
+            "{requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|line| line.contains("/repo/data/") && !line.contains("/repo/data/ ")),
+            "{requests:?}"
         );
     }
 
