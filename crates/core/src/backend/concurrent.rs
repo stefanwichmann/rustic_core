@@ -217,3 +217,23 @@ impl std::fmt::Debug for dyn ConcurrentWriteBackend {
         write!(f, "ConcurrentWriteBackend{{{}}}", self.location())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    #[test]
+    fn forgetting_a_cached_file_reaches_the_wrapped_backend() {
+        let mut back = MockBackend::new();
+        _ = back.expect_forget_cached().returning(|_, _| true);
+        let be: Arc<dyn ConcurrentWriteBackend> =
+            Arc::new(ConcurrencyBackend::new_with_default(back));
+        // through the trait object, which has an implementation of its own
+        assert!(ReadBackend::forget_cached(
+            &be,
+            FileType::Pack,
+            &Id::default()
+        ));
+    }
+}

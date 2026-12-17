@@ -166,7 +166,7 @@ pub use crate::{
         restore::{FileDirStats, RestoreOptions, RestorePlan, RestoreStats, SparseRestore},
         rewrite::RewriteOptions,
     },
-    concurrency::ConcurrencyOptions,
+    concurrency::{ConcurrencyOption, ConcurrencyOptions},
     error::{ErrorKind, RusticError, RusticResult, Severity, Status},
     id::{HexId, Id},
     progress::{
