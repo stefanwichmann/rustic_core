@@ -321,7 +321,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, decrypt::DecryptBackend},
+        backend::{MockBackend, concurrent::ConcurrencyBackend, decrypt::DecryptBackend},
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         id::Id,
     };
@@ -339,12 +339,16 @@ mod tests {
         let _ = back
             .expect_read_partial()
             .returning(move |_, _, _, _, _| Ok(stored.clone()));
+        let _ = back.expect_forget_cached().returning(|_, _| false);
         let entry = IndexEntry {
             blob_type: BlobType::Tree,
             pack: PackId::from(Id::default()),
             location,
         };
-        Ok((DecryptBackend::new(Arc::new(back), key), entry))
+        Ok((
+            DecryptBackend::new(Arc::new(ConcurrencyBackend::new_with_default(back)), key),
+            entry,
+        ))
     }
 
     #[test]

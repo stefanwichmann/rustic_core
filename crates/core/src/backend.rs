@@ -430,6 +430,7 @@ mock! {
             length: u32,
         ) -> RusticResult<Bytes>;
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String;
+        fn forget_cached(&self, tpe: FileType, id: &Id) -> bool;
     }
 
     impl WriteBackend for Backend {

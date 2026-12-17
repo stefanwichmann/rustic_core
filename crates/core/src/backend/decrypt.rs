@@ -883,7 +883,7 @@ mod tests {
         let _ = back
             .expect_read_full()
             .returning(move |_, _| Ok(stored.clone()));
-        DecryptBackend::new(Arc::new(back), key)
+        DecryptBackend::new(Arc::new(ConcurrencyBackend::new_with_default(back)), key)
     }
 
     #[test]
