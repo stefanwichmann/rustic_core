@@ -210,11 +210,30 @@ pub(crate) trait SetUpIteratorExt: Iterator + Sized {
         Self::Item: Send + 'env,
         O: Send + 'env,
     {
+        self.parallel_map_buffered_set_up(threads, threads * 2, scope, setup, f)
+    }
+
+    /// [`Self::parallel_map_set_up`] holding at most `buffer` items taken and
+    /// not yet handed on, where `pariter` holds twice its workers.
+    fn parallel_map_buffered_set_up<'env, 'scope, F, O>(
+        self,
+        threads: usize,
+        buffer: usize,
+        scope: &'scope Scope<'scope, 'env>,
+        setup: Option<&ThreadSetup>,
+        f: F,
+    ) -> ParallelMap<Self, O>
+    where
+        F: FnMut(Self::Item) -> O + Clone + Send + 'env,
+        Self::Item: Send + 'env,
+        O: Send + 'env,
+    {
         let mut setup = setup.cloned();
         let mut f = f;
         #[allow(clippy::disallowed_methods)]
         ParallelMapBuilder::new(self)
             .threads(threads)
+            .buffer_size(buffer)
             .with_scoped(scope, move |item| {
                 // each worker calls a copy of its own, so this runs once on each
                 run(setup.take().as_ref());

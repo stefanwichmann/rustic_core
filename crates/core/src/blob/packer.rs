@@ -896,17 +896,16 @@ impl Actor {
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
         let setup = thread_setup();
 
-        let thread =
-            spawn(setup.clone(), move || {
-                // `readahead_set_up` keeps pulling items after the consumer below
-                // stops at an error, so without this every queued pack would
-                // still be written, each with the backend's full retries.
-                // It is the number of the first pack known to have failed: a pack
-                // before it is never skipped, so the failure itself is what the
-                // consumer, which sees the packs in order, stops at.
-                let failed = AtomicUsize::new(usize::MAX);
-                scope(|scope| {
-                    let status = rx
+        let thread = spawn(setup.clone(), move || {
+            // `readahead_set_up` keeps pulling items after the consumer below
+            // stops at an error, so without this every queued pack would
+            // still be written, each with the backend's full retries.
+            // It is the number of the first pack known to have failed: a pack
+            // before it is never skipped, so the failure itself is what the
+            // consumer, which sees the packs in order, stops at.
+            let failed = AtomicUsize::new(usize::MAX);
+            scope(|scope| {
+                let status = rx
                     .into_iter()
                     .readahead_set_up(scope, setup.as_ref())
                     .map(|(file, index): (BytesList, IndexPack)| {
@@ -918,7 +917,7 @@ impl Actor {
                     })
                     .readahead_set_up(scope, setup.as_ref())
                     .enumerate()
-                    .concurrent_map_scoped(NonZero::new(par), scope, setup.as_ref(), |(nr, load)| {
+                    .parallel_map_buffered_set_up(par, par, scope, setup.as_ref(), |(nr, load)| {
                         if failed.load(Ordering::SeqCst) < nr {
                             return Err(RusticError::new(
                                 ErrorKind::Internal,
@@ -934,9 +933,9 @@ impl Actor {
                     .readahead_set_up(scope, setup.as_ref())
                     .try_for_each(|index| fwh.index(index?));
 
-                    _ = finish_tx.send(status);
-                });
+                _ = finish_tx.send(status);
             });
+        });
 
         Self {
             sender: tx,
@@ -1426,6 +1425,131 @@ mod tests {
             let data = Bytes::from(vec![seed; 2000]);
             let id = BlobId::from(hash(&data));
             _ = packer.add(data, id);
+        }
+
+        /// A backend whose pack writes wait until the test opens its gate.
+        #[derive(Debug, Default)]
+        struct GatedBackend {
+            open: std::sync::Mutex<bool>,
+            opened: std::sync::Condvar,
+            in_flight: AtomicUsize,
+            concurrency: ConcurrencyManager,
+        }
+
+        impl ReadBackend for GatedBackend {
+            fn location(&self) -> String {
+                "gated".to_string()
+            }
+            fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+                Ok(Vec::new())
+            }
+            fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+            fn read_partial(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _offset: u32,
+                _length: u32,
+            ) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+            fn warmup_path(&self, _tpe: FileType, id: &Id) -> String {
+                id.to_hex().to_string()
+            }
+        }
+
+        impl WriteBackend for GatedBackend {
+            fn write_bytes(
+                &self,
+                tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _content: BytesList,
+            ) -> RusticResult<()> {
+                if tpe == FileType::Pack {
+                    _ = self.in_flight.fetch_add(1, Ordering::SeqCst);
+                    let mut open = self.open.lock().unwrap();
+                    while !*open {
+                        open = self.opened.wait(open).unwrap();
+                    }
+                }
+                Ok(())
+            }
+            fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+                Ok(())
+            }
+        }
+
+        impl ConcurrentBackend for GatedBackend {
+            fn concurrency(&self) -> &ConcurrencyManager {
+                &self.concurrency
+            }
+        }
+
+        /// The packs a pack writer of `writes` at once has taken from its
+        /// queue while every write it began waits, and the writes begun.
+        fn packs_taken_while_writes_wait(writes: usize) -> (usize, usize) {
+            let mut options = crate::ConcurrencyOptions::default();
+            options.write = Some(crate::ConcurrencyOption::Threads(writes));
+            let backend = Arc::new(GatedBackend {
+                concurrency: ConcurrencyManager::new(options),
+                ..GatedBackend::default()
+            });
+            let be = DecryptBackend::new(backend.clone(), Key::new());
+            let indexer = Indexer::new(be.clone()).into_shared();
+            let actor = Actor::new(
+                FileWriterHandle {
+                    be,
+                    indexer,
+                    cacheable: false,
+                },
+                1,
+                writes,
+            );
+            let taken = AtomicUsize::new(0);
+            let seen = scope(|scope| {
+                _ = scope.spawn(|| {
+                    for seed in 0..40_u8 {
+                        let load = (BytesList::from(vec![seed; 100]), IndexPack::default());
+                        if actor.send(load).is_err() {
+                            break;
+                        }
+                        _ = taken.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                sleep(Duration::from_secs(1));
+                let seen = (
+                    taken.load(Ordering::SeqCst),
+                    backend.in_flight.load(Ordering::SeqCst),
+                );
+                *backend.open.lock().unwrap() = true;
+                backend.opened.notify_all();
+                seen
+            });
+            assert!(actor.finalize().is_ok());
+            seen
+        }
+
+        /// A pack waiting for a free write waits before the write stage,
+        /// which holds only the packs being written, where `pariter` would
+        /// hold twice its workers: each write allowed adds one pack held,
+        /// not three.
+        #[test]
+        fn a_pack_writer_holds_only_the_packs_it_writes() {
+            let (base, begun) = packs_taken_while_writes_wait(1);
+            assert_eq!(begun, 1);
+            for writes in [3, 5] {
+                let (taken, begun) = packs_taken_while_writes_wait(writes);
+                assert_eq!(begun, writes, "every write the limit allows begins");
+                assert_eq!(
+                    taken - base,
+                    writes - 1,
+                    "{writes} writes: {taken} packs taken, {base} with one"
+                );
+            }
         }
 
         #[test]
