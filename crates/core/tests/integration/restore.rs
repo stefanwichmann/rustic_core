@@ -252,3 +252,96 @@ fn test_restore_leaves_matching_metadata_unset(set_up_repo: Result<RepoOpen>) ->
     assert_eq!(fs::metadata(&file)?.modified()?, mtime);
     Ok(())
 }
+
+/// The names of the files `restore` reports finished to the destination's observer, sorted,
+/// each as often as it was reported.
+fn restore_reporting<S: IndexedFull>(
+    repo: &Repository<S>,
+    dir: &std::path::Path,
+) -> (Result<()>, Vec<String>) {
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result = (|| {
+        let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let dest = LocalDestination::new(dir.to_str().unwrap(), true, false)?.with_file_restored({
+            let reported = Arc::clone(&reported);
+            move |path| {
+                reported
+                    .lock()
+                    .unwrap()
+                    .push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        });
+        let opts = RestoreOptions::default();
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        repo.restore(plan, &opts, ls, &dest)?;
+        Ok(())
+    })();
+    let mut reported = reported.lock().unwrap().clone();
+    reported.sort();
+    (result, reported)
+}
+
+/// A destination's observer hears of each file once, when the restore has written the last of
+/// its contents or created it empty, and of no file the restore leaves as it was or could not
+/// write.
+#[cfg(unix)]
+#[rstest]
+fn test_restore_reports_each_file_it_finishes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = tempdir()?;
+    let mut seed: u64 = 7;
+    let big: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    fs::write(src.path().join("big.bin"), &big)?;
+    fs::write(src.path().join("small.txt"), "hello")?;
+    fs::write(src.path().join("empty"), "")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let fresh = tempdir()?;
+    let (result, reported) = restore_reporting(&repo, fresh.path());
+    result?;
+    assert_eq!(reported, ["big.bin", "empty", "small.txt"]);
+
+    let (result, reported) = restore_reporting(&repo, fresh.path());
+    result?;
+    assert!(
+        reported.is_empty(),
+        "a file already restored is left as it is: {reported:?}"
+    );
+
+    let refusing = tempdir()?;
+    let file = refusing.path().join("small.txt");
+    fs::write(&file, "old")?;
+    fs::set_permissions(&file, Permissions::from_mode(0o444))?;
+    // e.g. running as root; mode bits are not enforced
+    if OpenOptions::new().write(true).open(&file).is_ok() {
+        return Ok(());
+    }
+    let (result, reported) = restore_reporting(&repo, refusing.path());
+    assert!(result.is_err(), "the read-only file fails the restore");
+    assert!(
+        !reported.contains(&"small.txt".to_string()),
+        "the file it could not write: {reported:?}"
+    );
+    for name in &reported {
+        assert_eq!(
+            fs::read(refusing.path().join(name))?,
+            fs::read(src.path().join(name))?,
+            "{name} is complete"
+        );
+    }
+    Ok(())
+}

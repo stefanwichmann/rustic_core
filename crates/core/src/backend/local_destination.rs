@@ -6,6 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     num::TryFromIntError,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -160,9 +161,45 @@ pub struct LocalDestination {
     path: PathBuf,
     /// Whether we expect a single file as destination.
     is_file: bool,
+    /// An application's own observer of the files a restore finishes.
+    file_restored: Option<FileRestored>,
+}
+
+/// An application's own observer of the files a restore finishes, see
+/// [`LocalDestination::with_file_restored`].
+#[derive(Clone)]
+struct FileRestored(Arc<dyn Fn(&Path) + Send + Sync>);
+
+impl std::fmt::Debug for FileRestored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileRestored")
+    }
 }
 
 impl LocalDestination {
+    /// Calls `observer` once for each file a restore into this destination
+    /// finishes, with the file's path relative to the destination: when the
+    /// last of the contents the restore writes to it is written, and an empty
+    /// file when it is created.
+    ///
+    /// A file the restore leaves as it found it, because its contents already
+    /// match, is not reported, nor is a file whose writes the restore did not
+    /// all finish, because it failed or stopped. An application can so tell how
+    /// many files a restore that ended early left complete, which the byte
+    /// progress does not say.
+    #[must_use]
+    pub fn with_file_restored(mut self, observer: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+        self.file_restored = Some(FileRestored(Arc::new(observer)));
+        self
+    }
+
+    /// Reports `item` as finished to the observer, if there is one.
+    pub(crate) fn file_restored(&self, item: &Path) {
+        if let Some(FileRestored(observer)) = &self.file_restored {
+            observer(item);
+        }
+    }
+
     /// Create a new [`LocalDestination`]
     ///
     /// # Arguments
@@ -205,7 +242,11 @@ impl LocalDestination {
             }
         }
 
-        Ok(Self { path, is_file })
+        Ok(Self {
+            path,
+            is_file,
+            file_restored: None,
+        })
     }
 
     /// Path to the given item (relative to the base path)
