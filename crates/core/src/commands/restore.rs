@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 
@@ -592,8 +592,23 @@ fn restore_contents<S: Open>(
                 )
                 .attach_context("path", path.display().to_string())
             })?;
+            dest.file_restored(path);
         }
     }
+
+    // The bytes each file still has to be written, so a file is reported
+    // finished when its last write is done; a file nothing is written to has
+    // none and is not reported.
+    let unwritten: Vec<AtomicU64> = {
+        let mut unwritten = vec![0_u64; filenames.len()];
+        for ((_, bl, _), fls) in &restore_info {
+            for fl in fls.iter().filter(|fl| !fl.matches) {
+                unwritten[fl.file_idx] += u64::from(bl.data_length());
+            }
+        }
+        unwritten.into_iter().map(AtomicU64::new).collect()
+    };
+    let unwritten = &unwritten;
 
     let sizes = &Mutex::new(file_lengths);
 
@@ -750,6 +765,11 @@ fn restore_contents<S: Open>(
                                         return;
                                     }
                                     p.inc(size);
+                                    if unwritten[file_idx].fetch_sub(size, AtomicOrdering::AcqRel)
+                                        == size
+                                    {
+                                        dest.file_restored(path);
+                                    }
                                 };
                                 // Queued while fewer than `MAX_PENDING_WRITES` are,
                                 // otherwise written here. Unbounded, decoding runs
