@@ -1,7 +1,8 @@
 use std::{
+    collections::HashSet,
     num::{NonZero, NonZeroU32},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{JoinHandle, scope},
@@ -470,9 +471,19 @@ pub(crate) struct RawPacker<BE: DecryptWriteBackend> {
     basic: BasicPacker,
     /// The backend to write to.
     be: BE,
+    /// The indexer the pack writer adds each written pack to.
+    indexer: SharedIndexer<BE>,
+    /// The blobs of the packs handed to the pack writer and not yet
+    /// indexed, which neither the indexer nor `basic` knows.
+    writing: InFlight,
     /// The actor to write the pack file
     file_writer: Option<Actor>,
 }
+
+/// The IDs of the blobs whose packs are being written. A blob leaves only
+/// after its pack is in the indexer, so a check of this set and then of the
+/// indexer finds every blob handed to the pack writer.
+type InFlight = Arc<Mutex<HashSet<BlobId>>>;
 
 impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// Creates a new `RawPacker`.
@@ -499,11 +510,13 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             .limit_or(ConcurrencyClass::Write, NonZero::new(1).unwrap())
             .get();
 
+        let writing = InFlight::default();
         let file_writer = Some(Actor::new(
             FileWriterHandle {
                 be: be.clone(),
-                indexer,
+                indexer: indexer.clone(),
                 cacheable: blob_type.is_cacheable(),
+                writing: writing.clone(),
             },
             1,
             par,
@@ -512,6 +525,8 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         Self {
             basic: BasicPacker::new(blob_type, pack_sizer),
             be,
+            indexer,
+            writing,
             file_writer,
         }
     }
@@ -531,7 +546,8 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         Ok(self.basic.take_stats())
     }
 
-    /// Adds the already compressed/encrypted blob to the packfile without any check
+    /// Adds the already compressed/encrypted blob to the packfile, unless a
+    /// pack being written or the indexer already holds it
     ///
     /// # Arguments
     ///
@@ -551,6 +567,10 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         data_len: u64,
         uncompressed_length: Option<NonZeroU32>,
     ) -> RusticResult<()> {
+        // The set first: a blob leaves it only once the indexer holds it.
+        if self.writing.lock().unwrap().contains(id) || self.indexer.read().unwrap().has(id) {
+            return Ok(());
+        }
         self.basic
             .add_raw(data, id, data_len, uncompressed_length)?;
 
@@ -579,6 +599,10 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
 
         // write file to backend
         let (file, index) = self.basic.take_data();
+        self.writing
+            .lock()
+            .unwrap()
+            .extend(index.blobs.iter().map(|blob| blob.id));
         self.file_writer
             .as_ref()
             .unwrap()
@@ -595,7 +619,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     }
 
     fn has(&self, id: &BlobId) -> bool {
-        self.basic.has(id)
+        self.basic.has(id) || self.writing.lock().unwrap().contains(id)
     }
 }
 
@@ -845,6 +869,8 @@ pub(crate) struct FileWriterHandle<BE: DecryptWriteBackend> {
     indexer: SharedIndexer<BE>,
     /// Whether the file is cacheable.
     cacheable: bool,
+    /// The blobs of the packs being written, which leave once indexed.
+    writing: InFlight,
 }
 
 impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
@@ -861,7 +887,13 @@ impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
     }
 
     fn index(&self, index: IndexPack) -> RusticResult<()> {
+        let ids: Vec<BlobId> = index.blobs.iter().map(|blob| blob.id).collect();
         self.indexer.write().unwrap().add(index)?;
+        let mut writing = self.writing.lock().unwrap();
+        for id in &ids {
+            _ = writing.remove(id);
+        }
+        drop(writing);
         Ok(())
     }
 }
@@ -1430,7 +1462,7 @@ mod tests {
         /// A backend whose pack writes wait until the test opens its gate.
         #[derive(Debug, Default)]
         struct GatedBackend {
-            open: std::sync::Mutex<bool>,
+            open: Mutex<bool>,
             opened: std::sync::Condvar,
             in_flight: AtomicUsize,
             concurrency: ConcurrencyManager,
@@ -1505,6 +1537,7 @@ mod tests {
                     be,
                     indexer,
                     cacheable: false,
+                    writing: InFlight::default(),
                 },
                 1,
                 writes,
@@ -1550,6 +1583,38 @@ mod tests {
                     "{writes} writes: {taken} packs taken, {base} with one"
                 );
             }
+        }
+
+        /// A blob whose pack is being written, and so not yet indexed, is
+        /// not packed again when it comes a second time.
+        #[test]
+        fn a_blob_in_a_pack_being_written_is_not_packed_again() {
+            let backend = Arc::new(GatedBackend::default());
+            let be = DecryptBackend::new(backend.clone(), Key::new());
+            let indexer = Indexer::new(be.clone()).into_shared();
+            let packer = Packer::new(be, BlobType::Data, indexer, PackSizer::fixed(1000)).unwrap();
+            let data = Bytes::from(vec![7_u8; 2000]);
+            let id = BlobId::from(hash(&data));
+            // Fills a pack, which goes to the writer and waits at the gate.
+            packer.add_raw(data.clone(), &id, 2000, None).unwrap();
+            let waited = std::time::Instant::now();
+            while backend.in_flight.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(10),
+                    "the pack reached the backend"
+                );
+                sleep(Duration::from_millis(10));
+            }
+            packer.add_raw(data, &id, 2000, None).unwrap();
+            *backend.open.lock().unwrap() = true;
+            backend.opened.notify_all();
+            let stats = packer.finalize().unwrap();
+            assert_eq!(stats.blobs, 1, "the blob was packed once");
+            assert_eq!(
+                backend.in_flight.load(Ordering::SeqCst),
+                1,
+                "one pack was written"
+            );
         }
 
         #[test]
