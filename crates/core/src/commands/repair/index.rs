@@ -11,7 +11,7 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
     repository::{Open, Repository},
 };
 
@@ -50,6 +50,7 @@ pub(crate) fn repair_index<S: Open>(
     }
 
     let be = repo.dbe();
+    let index_ids = list_index_files(repo)?;
     let mut checker = PackChecker::new(repo)?;
 
     // The index files replaced are removed only once everything that replaces
@@ -57,7 +58,7 @@ pub(crate) fn repair_index<S: Open>(
     let mut replaced = Vec::new();
 
     let p = repo.progress_counter("reading index...");
-    for index in be.stream_all::<IndexFile>(&p)? {
+    for index in be.stream_list::<IndexFile>(index_ids, &p)? {
         let (index_id, index) = index?;
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
         match (changed, dry_run) {
@@ -111,6 +112,25 @@ pub(crate) fn repair_index<S: Open>(
     }
 
     Ok(())
+}
+
+/// Lists the index files, which must happen before the packs are listed.
+///
+/// A client writes a pack before the index file naming it. Listing the index
+/// files first therefore guarantees that every pack a listed index file names
+/// was written before the pack listing: a pack it names that the pack listing
+/// lacks really is missing, and is not one a concurrent backup wrote between
+/// the two listings. Index files written after this listing are left alone.
+fn list_index_files<S: Open>(repo: &Repository<S>) -> RusticResult<Vec<IndexId>> {
+    let p = repo.progress_spinner("listing index files...");
+    let ids = repo
+        .dbe()
+        .list(FileType::Index)?
+        .into_iter()
+        .map(IndexId::from)
+        .collect();
+    p.finish();
+    Ok(ids)
 }
 
 struct PackChecker {
@@ -183,11 +203,12 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     repo: &Repository<S>,
     mut collector: IndexCollector,
 ) -> RusticResult<GlobalIndex> {
+    let index_ids = list_index_files(repo)?;
     let mut checker = PackChecker::new(repo)?;
     let be = repo.dbe();
 
     let p = repo.progress_counter("reading index...");
-    for index in be.stream_all::<IndexFile>(&p)? {
+    for index in be.stream_list::<IndexFile>(index_ids, &p)? {
         collector.extend(checker.check_pack(index?.1, false).0.packs);
     }
     p.finish();

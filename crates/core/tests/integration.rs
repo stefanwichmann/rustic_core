@@ -34,6 +34,7 @@ mod integration {
     mod find;
     mod hotcold;
     mod key;
+    mod lock_free;
     mod ls;
     mod prune;
     mod repair_index;
