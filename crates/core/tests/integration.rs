@@ -42,6 +42,7 @@ mod integration {
     mod restore;
     mod rewrite;
     mod snapshots;
+    mod typed_blobs;
     mod vfs;
     use super::*;
 }

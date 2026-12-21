@@ -213,6 +213,9 @@ pub struct Packer<BE: DecryptWriteBackend> {
     raw_packer: Arc<RwLock<RawPacker<BE>>>,
     /// The shared indexer containing the backend.
     indexer: SharedIndexer<BE>,
+    /// The type of the blobs this packer packs, which the indexer's checks
+    /// need: a data and a tree blob with one id are two blobs.
+    blob_type: BlobType,
     /// The sender to send blobs to the raw packer.
     sender: Sender<(Bytes, BlobId)>,
     /// The receiver to receive the status from the raw packer.
@@ -287,7 +290,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                     }))
                     .readahead_set_up(scope, setup.as_ref())
                     // early check if id is already contained
-                    .filter(|(_, id)| !indexer.read().unwrap().has(id))
+                    .filter(|(_, id)| !indexer.read().unwrap().has(blob_type, id))
                     .filter(|(_, id)| !raw_packer.read().unwrap().has(id))
                     .readahead_set_up(scope, setup.as_ref())
                     // Concurrency: We should be CPU bound, but also need to
@@ -310,8 +313,10 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                     // check again if id is already contained
                     // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
                     .filter(|res| {
-                        res.as_ref()
-                            .map_or_else(|_| true, |(_, id, _, _)| !indexer.read().unwrap().has(id))
+                        res.as_ref().map_or_else(
+                            |_| true,
+                            |(_, id, _, _)| !indexer.read().unwrap().has(blob_type, id),
+                        )
                     })
                     .try_for_each(|item: RusticResult<_>| -> RusticResult<()> {
                         // a packer dropped without `finalize` adds nothing more, as
@@ -339,6 +344,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         Ok(Self {
             raw_packer: raw_packer_handle,
             indexer: indexer_handle,
+            blob_type,
             sender: tx,
             finish: finish_rx,
             finalizing: finalizing_handle,
@@ -391,7 +397,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         uncompressed_length: Option<NonZeroU32>,
     ) -> RusticResult<()> {
         // only add if this blob is not present
-        if self.indexer.read().unwrap().has(id) {
+        if self.indexer.read().unwrap().has(self.blob_type, id) {
             Ok(())
         } else {
             self.raw_packer
@@ -568,7 +574,9 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         uncompressed_length: Option<NonZeroU32>,
     ) -> RusticResult<()> {
         // The set first: a blob leaves it only once the indexer holds it.
-        if self.writing.lock().unwrap().contains(id) || self.indexer.read().unwrap().has(id) {
+        if self.writing.lock().unwrap().contains(id)
+            || self.indexer.read().unwrap().has(self.basic.blob_type, id)
+        {
             return Ok(());
         }
         self.basic
