@@ -316,11 +316,14 @@ pub(crate) fn check_repository<S: Open>(
         // `ReadPacks` over `GetPacks`: a pack no snapshot references, the copy of a blob held
         // twice that no read picks, and a pack a prune marked all hold blobs a later backup
         // may reuse. The index yields its unmarked packs only; a marked pack is read too, once.
+        // An entry without blobs is a pack no index named when a prune marked it, as a stopped
+        // backup leaves it: no read can use it, and its header's length is not known from the
+        // entry, so it is passed over.
         let index_packs: Vec<_> = index_be.into_index().into_iter().collect();
         let unmarked: BTreeSet<_> = index_packs.iter().map(|p| p.id).collect();
         let marked_packs = marked_packs
             .into_iter()
-            .filter(|p| !unmarked.contains(&p.id));
+            .filter(|p| !p.blobs.is_empty() && !unmarked.contains(&p.id));
         let packs = index_packs
             .into_iter()
             .chain(marked_packs)

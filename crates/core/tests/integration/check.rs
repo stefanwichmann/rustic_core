@@ -591,3 +591,77 @@ fn test_check_reads_a_pack_holding_only_a_root_tree() -> Result<()> {
     );
     Ok(())
 }
+
+/// A prune marks a pack no index names, as a stopped backup leaves it, with an index entry that
+/// lists no blobs. No read can use such a pack, so read data passes over it: it reports neither
+/// the intact pack nor a damaged one, while the kept snapshot's packs are still read.
+#[test]
+fn test_check_passes_over_a_marked_pack_whose_entry_lists_no_blobs() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    use rustic_core::{
+        BackupOptions, FileType, Id, PruneOptions, ReadBackend, WriteBackend,
+        repofile::{BlobType, IndexFile, SnapshotFile},
+    };
+    let repo = ReadDataRepo::new()?;
+    let (kept, stopped) = (read_data_source(1)?, read_data_source(2)?);
+    let _ = repo.open()?.to_indexed_ids()?.backup(
+        &BackupOptions::default(),
+        &read_data_paths(&kept),
+        SnapshotFile::default(),
+    )?;
+    let kept_packs = repo.index_packs()?;
+    let index_before: BTreeSet<Id> = repo.be.list(FileType::Index)?.into_iter().collect();
+    let snapshot = repo.open()?.to_indexed_ids()?.backup(
+        &BackupOptions::default(),
+        &read_data_paths(&stopped),
+        SnapshotFile::default(),
+    )?;
+    let unindexed = repo.added(&kept_packs, BlobType::Data)?;
+    assert_eq!(unindexed.len(), 1);
+    // without its snapshot and index the second backup is one stopped before it wrote them
+    repo.open()?.delete_snapshots(&[snapshot.id])?;
+    for id in repo.be.list(FileType::Index)? {
+        if !index_before.contains(&id) {
+            repo.be.remove(FileType::Index, &id, false)?;
+        }
+    }
+    let client = repo.open()?;
+    let prune = PruneOptions::default();
+    let plan = client.prune_plan(&prune)?;
+    client.prune(&prune, plan)?;
+    let mut marked = Vec::new();
+    for file in repo.open()?.stream_files::<IndexFile>()? {
+        marked.extend(file?.1.packs_to_delete);
+    }
+    let entry = marked
+        .iter()
+        .find(|p| p.id == unindexed[0].id)
+        .expect("the prune marked the unindexed pack");
+    assert!(entry.blobs.is_empty(), "the entry lists no blobs");
+    let check = || -> Result<_> {
+        Ok(repo
+            .open()?
+            .check(CheckOptions::default().read_data(true))?)
+    };
+
+    let intact = check()?;
+    assert!(intact.0.is_empty(), "the intact pack: {intact:?}");
+
+    // `unindexed` still has the blobs the marked entry lacks
+    repo.damage_blobs(&unindexed[0])?;
+    let damaged = check()?;
+    assert!(damaged.0.is_empty(), "the damaged pack: {damaged:?}");
+
+    let kept_data = kept_packs
+        .iter()
+        .find(|p| p.blob_type() == BlobType::Data)
+        .expect("the kept snapshot's data pack");
+    repo.damage_blobs(kept_data)?;
+    let reported = format!("{:?}", check()?);
+    assert!(
+        reported.contains(&kept_data.id.to_hex().to_string()),
+        "the kept snapshot's damaged pack is not reported: {reported}"
+    );
+    Ok(())
+}
