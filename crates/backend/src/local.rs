@@ -217,6 +217,17 @@ impl LocalBackend {
 }
 
 impl LocalBackend {
+    /// The name of a temporary file to write the file `id` of type `tpe` into: one of its
+    /// own, as restic's `os.CreateTemp(dir, name+"-tmp-")` makes, so two writers of one
+    /// name, such as two clients writing one config, never write into one file.
+    fn temporary_filename(tpe: FileType, id: &Id) -> String {
+        format!(
+            "{}-tmp-{:016x}",
+            Self::filename(tpe, id),
+            rand::random::<u64>()
+        )
+    }
+
     /// Sync the folder `path`, so a file renamed into it survives a power loss, as
     /// restic's `fsyncDir` does.
     ///
@@ -635,7 +646,7 @@ impl WriteBackend for LocalBackend {
         })?;
 
         // Write to temporary file
-        let filename_tmp = parent.join(Self::filename(tpe, id) + "-tmp-");
+        let filename_tmp = parent.join(Self::temporary_filename(tpe, id));
         let size = content.size();
         let reader = content.reader();
         match write_local_file(
@@ -884,6 +895,60 @@ mod tests {
             !message.contains("No repository config file found"),
             "{message}"
         );
+    }
+
+    // Two writers of one file name at once, from two clients of one folder, each write
+    // their own temporary file, so the file is one writer's whole.
+    #[test]
+    #[allow(clippy::naive_bytecount, clippy::needless_collect)] // both spawn before either joins
+    fn two_writers_of_one_file_each_write_their_own() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        const SIZE: usize = 32 << 20;
+        let repo = fresh_repo("two-writers");
+        LocalBackend::new(repo.to_string_lossy(), [])
+            .unwrap()
+            .create()
+            .unwrap();
+        let mut failures = Vec::new();
+        for round in 0..10 {
+            let barrier = Arc::new(Barrier::new(2));
+            let writers: Vec<_> = b"AB"
+                .iter()
+                .map(|&byte| {
+                    // each client has its own backend, as two machines do
+                    let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+                    let barrier = Arc::clone(&barrier);
+                    thread::spawn(move || {
+                        let content = Bytes::from(vec![byte; SIZE]).into();
+                        _ = barrier.wait();
+                        backend
+                            .write_bytes(FileType::Config, &Id::default(), false, content)
+                            .map_err(|err| err.to_string())
+                    })
+                })
+                .collect();
+            let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+            let written = fs::read(repo.join("config")).unwrap();
+            let a = written.iter().filter(|&&b| b == b'A').count();
+            let b = written.iter().filter(|&&b| b == b'B').count();
+            let whole = written.len() == SIZE && (a == SIZE || b == SIZE);
+            if !whole || results.iter().any(Result::is_err) {
+                failures.push(format!(
+                    "round {round}: {a} bytes of A and {b} of B in {} bytes, results {results:?}",
+                    written.len()
+                ));
+                break;
+            }
+        }
+        let left: Vec<_> = fs::read_dir(&repo)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("-tmp-"))
+            .collect();
+        fs::remove_dir_all(&repo).unwrap();
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(left.is_empty(), "temporary files left: {left:?}");
     }
 
     /// The interposer `the_folder_is_synced_after_a_write` runs the write under: it
