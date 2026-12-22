@@ -45,3 +45,62 @@ fn test_repair_snapshots(#[case] repo_file: &str, insta_node_redaction: Settings
 
     Ok(())
 }
+
+/// A snapshot repair whose tree pack write is refused leaves no saved copy whose trees are in
+/// no index.
+#[test]
+fn repair_snapshots_saves_no_copy_whose_trees_are_unindexed() -> Result<()> {
+    use std::{collections::BTreeSet, sync::Arc};
+
+    use rustic_backend::LocalBackend;
+    use rustic_core::{Credentials, FileType, Repository, RepositoryBackends, RepositoryOptions};
+
+    use super::lock_free::Hooked;
+
+    let dir = tempdir()?;
+    // unpack the fixture through the shared helper, then open it hooked
+    _ = repo_from_fixture(&dir, "repo-index-missing-blob.tar.gz")?;
+    let local = LocalBackend::new(dir.path().join("repo").to_str().unwrap(), None)?;
+    let hooked = Hooked::new(Arc::new(local));
+    let open = |be: Arc<dyn rustic_core::WriteBackend>| {
+        Repository::new(
+            &RepositoryOptions::default().no_cache(true),
+            &RepositoryBackends::new(be, None),
+        )?
+        .open(&Credentials::password("geheim"))
+    };
+    let repo = open(hooked.clone())?;
+    let before: BTreeSet<_> = repo
+        .get_all_snapshots()?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+
+    // the pack holding the repaired trees cannot be written
+    hooked.refuse_writes_of(Some(FileType::Pack));
+    let snapshots = repo.get_all_snapshots()?;
+    let repo = repo.to_indexed()?;
+    let result = repo.repair_snapshots(&RepairSnapshotsOptions::default(), snapshots, false);
+    hooked.refuse_writes_of(None);
+    assert!(result.is_err(), "the refused write is returned");
+
+    let repo = open(hooked.inner.clone())?.to_indexed()?;
+    for snap in repo.get_all_snapshots()? {
+        let root = repo.node_from_snapshot_and_path(&snap, "")?;
+        let listing: RusticResult<Vec<_>> = repo
+            .ls(&root, &LsOptions::default())
+            .and_then(Iterator::collect);
+        assert!(
+            listing.is_ok(),
+            "snapshot {} ({}) has a tree in no index: {}",
+            snap.id,
+            if before.contains(&snap.id) {
+                "an original"
+            } else {
+                "a copy the failed repair saved"
+            },
+            listing.err().unwrap().display_log()
+        );
+    }
+    Ok(())
+}

@@ -11,10 +11,10 @@ use bytes::Bytes;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, FileType, Id,
+    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, FileType, Id,
     IndexedFullStatus, KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend,
-    RepairIndexOptions, Repository, RepositoryBackends, RepositoryOptions, RusticResult,
-    WriteBackend,
+    RepairIndexOptions, Repository, RepositoryBackends, RepositoryOptions, RusticError,
+    RusticResult, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -31,10 +31,11 @@ type TwoClients = (
 );
 
 /// A backend that runs a hook once, right after a listing of one file type
-/// returns.
-struct Hooked {
-    inner: Arc<dyn WriteBackend>,
+/// returns, and that refuses writes of one file type while told to.
+pub(super) struct Hooked {
+    pub(super) inner: Arc<dyn WriteBackend>,
     after_list: Mutex<Option<(FileType, Hook)>>,
+    refuse_writes: Mutex<Option<FileType>>,
 }
 
 impl std::fmt::Debug for Hooked {
@@ -44,15 +45,20 @@ impl std::fmt::Debug for Hooked {
 }
 
 impl Hooked {
-    fn new(inner: Arc<dyn WriteBackend>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn WriteBackend>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             after_list: Mutex::new(None),
+            refuse_writes: Mutex::new(None),
         })
     }
 
     fn after_listing(&self, tpe: FileType, hook: impl FnOnce() + Send + 'static) {
         *self.after_list.lock().unwrap() = Some((tpe, Box::new(hook)));
+    }
+
+    pub(super) fn refuse_writes_of(&self, tpe: Option<FileType>) {
+        *self.refuse_writes.lock().unwrap() = tpe;
     }
 }
 
@@ -111,6 +117,9 @@ impl WriteBackend for Hooked {
         cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
+        if *self.refuse_writes.lock().unwrap() == Some(tpe) {
+            return Err(RusticError::new(ErrorKind::Backend, "write refused"));
+        }
         self.inner.write_bytes(tpe, id, cacheable, content)
     }
 
