@@ -27,7 +27,7 @@ use crate::{
     blob::{
         BlobId, BlobLocations, BlobType, BlobTypeMap, Initialize,
         packer::{BlobCopier, CopyPackBlobs, PackSizer},
-        tree::TreeStreamerOnce,
+        tree::{TreeId, TreeStreamerOnce},
     },
     concurrency::ConcurrencyClass,
     error::{ErrorKind, RusticError, RusticResult},
@@ -677,6 +677,12 @@ impl PrunePlan {
             .attach_context("config_version", version.to_string()));
         }
 
+        // The snapshots are read before the index: a backup writes its index files
+        // before its snapshot, so every blob a snapshot read here references is in an
+        // index file listed below. A backup that finishes during the index read is
+        // either wholly in it, or only its blobs are, which are then unused yet.
+        let snap_trees = read_snapshot_trees(repo, be, &opts.ignore_snaps)?;
+
         let mut index_files = Vec::new();
 
         let p = repo.progress_counter("reading index...");
@@ -693,7 +699,7 @@ impl PrunePlan {
         let (used_ids, total_size) = {
             let index = GlobalIndex::new_from_index(index_collector.into_index());
             let total_size = BlobTypeMap::init(|blob_type| index.total_size(blob_type));
-            let used_ids = find_used_blobs(repo, be, &index, &opts.ignore_snaps)?;
+            let used_ids = find_used_blobs(repo, be, &index, snap_trees)?;
             (used_ids, total_size)
         };
 
@@ -1479,23 +1485,20 @@ impl PackInfo {
     }
 }
 
-/// Find used blobs in repo and return a map of used ids.
+/// Read the root trees of every snapshot but those to ignore.
 ///
 /// # Arguments
 ///
-/// * `index` - The index to use
 /// * `ignore_snaps` - The snapshots to ignore
-/// * `pb` - The progress bars
 ///
 /// # Errors
 ///
-// TODO!: add errors!
-fn find_used_blobs<S>(
+/// * If the snapshots could not be listed or read.
+fn read_snapshot_trees<S>(
     repo: &Repository<S>,
     be: &impl DecryptReadBackend,
-    index: &impl ReadGlobalIndex,
     ignore_snaps: &[SnapshotId],
-) -> RusticResult<UsedBlobs> {
+) -> RusticResult<Vec<TreeId>> {
     let ignore_snaps: BTreeSet<_> = ignore_snaps.iter().collect();
 
     let p = repo.progress_counter("reading snapshots...");
@@ -1511,7 +1514,25 @@ fn find_used_blobs<S>(
         .map_ok(|(_, snap)| snap.tree)
         .try_collect()?;
     p.finish();
+    Ok(snap_trees)
+}
 
+/// Find the blobs the given snapshot trees use and return a map of used ids.
+///
+/// # Arguments
+///
+/// * `index` - The index to use
+/// * `snap_trees` - The root trees of the snapshots
+///
+/// # Errors
+///
+// TODO!: add errors!
+fn find_used_blobs<S>(
+    repo: &Repository<S>,
+    be: &impl DecryptReadBackend,
+    index: &impl ReadGlobalIndex,
+    snap_trees: Vec<TreeId>,
+) -> RusticResult<UsedBlobs> {
     let mut ids: BTreeMap<_, _> = snap_trees
         .iter()
         .map(|id| ((BlobType::Tree, BlobId::from(**id)), 0))
@@ -1555,7 +1576,6 @@ fn collect_used_node_blobs(nodes: impl IntoIterator<Item = Node>, ids: &mut Used
 mod tests {
     use super::*;
     use crate::backend::node::Node;
-    use crate::blob::tree::TreeId;
     use crate::id::Id;
 
     /// The time a test pack was marked, relative to now.

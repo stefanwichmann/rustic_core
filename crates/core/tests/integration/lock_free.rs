@@ -12,8 +12,8 @@ use tempfile::tempdir;
 
 use rustic_core::{
     BackupOptions, BytesList, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus,
-    KeyOptions, LsOptions, OpenStatus, PathList, ReadBackend, RepairIndexOptions, Repository,
-    RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
+    KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend, RepairIndexOptions,
+    Repository, RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -207,4 +207,36 @@ fn repair_index_keeps_a_pack_written_between_its_listings() -> Result<()> {
     assert_eq!(packs, 4, "both backups' data and tree packs exist");
     let after = client(storage, &key)?.to_indexed()?;
     every_file_reads(&after)
+}
+
+/// A backup that writes its index after prune reads the index, and its
+/// snapshot before prune would list the snapshots, does not fail the prune,
+/// and the prune and the next one keep its data.
+#[test]
+fn prune_plan_accepts_a_backup_written_during_its_index_read() -> Result<()> {
+    let (hooked, first, second, key) = two_clients(&["a"])?;
+    let storage = hooked.inner.clone();
+
+    // The second client's backup runs right after prune lists the index files.
+    hooked.after_listing(FileType::Index, move || {
+        _ = backup(second, "b").expect("the second client's backup");
+    });
+    let opts = PruneOptions::default();
+    let plan = first.prune_plan(&opts);
+
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(err) => panic!(
+            "prune plan fails on a sound repository: {}",
+            err.display_log()
+        ),
+    };
+    first.prune(&opts, plan)?;
+    every_file_reads(&client(storage.clone(), &key)?.to_indexed()?)?;
+
+    let repo = client(storage.clone(), &key)?;
+    let opts = opts.keep_marked(jiff::Span::new());
+    let plan = repo.prune_plan(&opts)?;
+    repo.prune(&opts, plan)?;
+    every_file_reads(&client(storage, &key)?.to_indexed()?)
 }
