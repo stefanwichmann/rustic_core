@@ -189,3 +189,102 @@ fn test_check_reports_a_truncated_tree_pack_and_returns(#[case] cached: bool) ->
     assert!(!cached_copy, "the truncated pack was cached");
     Ok(())
 }
+
+/// A repository where a client whose index predates another client's prune backed up again,
+/// reusing blobs that only the packs the prune marked hold. The backend, the client and the
+/// marked packs.
+fn backup_reusing_marked_packs() -> Result<(
+    std::sync::Arc<rustic_testing::backend::in_memory_backend::InMemoryBackend>,
+    rustic_core::Repository<rustic_core::OpenStatus>,
+    Vec<rustic_core::repofile::IndexPack>,
+)> {
+    use std::{fs, sync::Arc};
+
+    use rustic_core::{
+        BackupOptions, ConfigOptions, Credentials, KeyOptions, PathList, PruneOptions, Repository,
+        RepositoryBackends, RepositoryOptions,
+        repofile::{IndexFile, MasterKey, SnapshotFile},
+    };
+    use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let key = MasterKey::new();
+    let opts = RepositoryOptions::default().no_cache(true);
+    let open = || Repository::new(&opts, &backends)?.open(&Credentials::Masterkey(key.clone()));
+    let _ = Repository::new(&opts, &backends)?.init(
+        &Credentials::Masterkey(key.clone()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    fs::create_dir(source.path().join("sub"))?;
+    fs::write(source.path().join("sub/file.txt"), b"content")?;
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let first = open()?.to_indexed_ids()?.backup(
+        &BackupOptions::default(),
+        &paths,
+        SnapshotFile::default(),
+    )?;
+
+    // client 1 loads the index
+    let client_1 = open()?.to_indexed_ids()?;
+
+    // client 2 forgets the snapshot and prunes, which marks its packs
+    let client_2 = open()?;
+    client_2.delete_snapshots(&[first.id])?;
+    let prune = PruneOptions::default();
+    let plan = client_2.prune_plan(&prune)?;
+    client_2.prune(&prune, plan)?;
+    let mut marked = Vec::new();
+    for file in open()?.stream_files::<IndexFile>()? {
+        let (_, file) = file?;
+        marked.extend(file.packs_to_delete);
+        marked.extend(file.packs_to_recover);
+    }
+    assert!(!marked.is_empty(), "prune marked the packs");
+
+    // client 1 backs up the same data with one file more, reusing the marked blobs
+    fs::write(source.path().join("new.txt"), b"new")?;
+    let _ = client_1.backup(&BackupOptions::default(), &paths, SnapshotFile::default())?;
+    Ok((be, open()?, marked))
+}
+
+/// Blobs that only a marked pack holds are in the index check uses, as in the one every other
+/// read uses: check finds nothing wrong.
+#[test]
+fn test_check_accepts_blobs_that_only_a_marked_pack_holds() -> Result<()> {
+    let (_, repo, _) = backup_reusing_marked_packs()?;
+
+    let results = repo.check(CheckOptions::default().read_data(true))?;
+
+    assert!(results.is_ok().is_ok(), "{results:?}");
+    Ok(())
+}
+
+/// Read data reads a marked pack holding blobs in use.
+#[test]
+fn test_check_reads_a_marked_pack_holding_blobs_in_use() -> Result<()> {
+    use rustic_core::{FileType, ReadBackend, WriteBackend, repofile::BlobType};
+
+    let (be, repo, marked) = backup_reusing_marked_packs()?;
+    let data = marked
+        .iter()
+        .find(|p| p.blob_type() == BlobType::Data)
+        .expect("a marked data pack");
+    let mut bytes = be.read_full(FileType::Pack, &data.id)?.to_vec();
+    for blob in &data.blobs {
+        bytes[blob.location.offset as usize] ^= 0xff;
+    }
+    be.remove(FileType::Pack, &data.id, false)?;
+    be.write_bytes(FileType::Pack, &data.id, false, bytes.into())?;
+
+    let results = repo.check(CheckOptions::default().read_data(true))?;
+
+    let reported = format!("{results:?}");
+    assert!(
+        reported.contains(&data.id.to_hex().to_string()),
+        "the damaged marked pack is not reported: {reported}"
+    );
+    Ok(())
+}

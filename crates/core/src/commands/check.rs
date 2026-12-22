@@ -273,7 +273,8 @@ pub(crate) fn check_repository<S: Open>(
         }
     }
 
-    let (index_collector, missing_packs) = check_packs(repo, be, hot_be.as_ref(), &collector)?;
+    let (index_collector, missing_packs, marked_packs) =
+        check_packs(repo, be, hot_be.as_ref(), &collector)?;
 
     if let Some(cache) = &cache {
         let p = repo.progress_spinner("cleaning up packs from cache...");
@@ -311,9 +312,16 @@ pub(crate) fn check_repository<S: Open>(
         .unwrap_or_default();
 
     if opts.read_data {
-        let packs = index_be
-            .into_index()
+        // the index yields its unmarked packs only; a marked pack that also holds blobs in use
+        // is read too, once
+        let index_packs: Vec<_> = index_be.into_index().into_iter().collect();
+        let unmarked: BTreeSet<_> = index_packs.iter().map(|p| p.id).collect();
+        let marked_packs = marked_packs
             .into_iter()
+            .filter(|p| !unmarked.contains(&p.id));
+        let packs = index_packs
+            .into_iter()
+            .chain(marked_packs)
             .filter(|p| !missing_packs.contains_key(&p.id))
             .filter(|p| packs.contains(&p.id));
 
@@ -483,70 +491,82 @@ type IndexPacks = BTreeMap<PackId, (u32, IndexMarkType)>;
 ///
 /// # Returns
 ///
-/// The index collector
+/// The index collector, holding the marked packs as the fallback every other read uses, the
+/// packs found missing, and the marked packs, which the collector's index does not yield as packs
 fn check_packs<S: Open>(
     repo: &Repository<S>,
     be: &impl DecryptReadBackend,
     hot_be: Option<&impl ReadBackend>,
     collector: &CheckResultsCollector,
-) -> RusticResult<(IndexCollector, IndexPacks)> {
+) -> RusticResult<(IndexCollector, IndexPacks, Vec<IndexPack>)> {
     let p = repo.progress_counter("reading index...");
     // An index file replaced by another client meanwhile reads the index again, so the errors
     // found in the index files are added only once it is read.
-    let (index_collector, mut packs, tree_packs, errors) = be.read_all_listed::<IndexFile, _>(
-        &p,
-        || {
-            (
-                IndexCollector::new(IndexType::Full),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                Vec::new(),
-            )
-        },
-        |(index_collector, packs, tree_packs, errors), _, index| {
-            index_collector.extend(index.packs.clone());
-            for p in index.all_packs() {
-                let check_time = p.has_mark(); // Check if time is set for packs marked to delete
-                let blob_type = p.blob_type();
-                let pack_size = p.pack_size();
-                _ = packs.insert(p.id, (pack_size, p.mark));
-                if hot_be.is_some() && blob_type == BlobType::Tree {
-                    _ = tree_packs.insert(p.id, (pack_size, p.mark));
-                }
-
-                // Check if time is set _
-                if check_time && p.time.is_none() {
-                    errors.push(CheckError::PackTimeNotSet { id: p.id });
-                }
-
-                // check offsests in index
-                let mut expected_offset: u32 = 0;
-                let mut blobs = p.blobs;
-                blobs.sort_unstable();
-                for blob in blobs {
-                    if blob.tpe != blob_type {
-                        errors.push(CheckError::PackBlobTypesMismatch {
-                            id: p.id,
-                            blob_id: blob.id,
-                            blob_type: blob.tpe,
-                            expected: blob_type,
-                        });
+    let (index_collector, mut packs, tree_packs, errors, marked) = be
+        .read_all_listed::<IndexFile, _>(
+            &p,
+            || {
+                (
+                    IndexCollector::new(IndexType::Full),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            },
+            |(index_collector, packs, tree_packs, errors, marked), _, index| {
+                // Marked packs too, as the index every other read uses holds them (`index.rs`): a
+                // backup whose index was loaded before a prune marked a pack reuses its blobs.
+                index_collector.extend(index.clone().all_packs());
+                marked.extend(
+                    index
+                        .packs_to_delete
+                        .iter()
+                        .chain(&index.packs_to_recover)
+                        .cloned(),
+                );
+                for p in index.all_packs() {
+                    let check_time = p.has_mark(); // Check if time is set for packs marked to delete
+                    let blob_type = p.blob_type();
+                    let pack_size = p.pack_size();
+                    _ = packs.insert(p.id, (pack_size, p.mark));
+                    if hot_be.is_some() && blob_type == BlobType::Tree {
+                        _ = tree_packs.insert(p.id, (pack_size, p.mark));
                     }
 
-                    if blob.location.offset != expected_offset {
-                        errors.push(CheckError::PackBlobOffsetMismatch {
-                            id: p.id,
-                            blob_id: blob.id,
-                            offset: blob.location.offset,
-                            expected: expected_offset,
-                        });
+                    // Check if time is set _
+                    if check_time && p.time.is_none() {
+                        errors.push(CheckError::PackTimeNotSet { id: p.id });
                     }
-                    expected_offset += blob.location.length;
+
+                    // check offsests in index
+                    let mut expected_offset: u32 = 0;
+                    let mut blobs = p.blobs;
+                    blobs.sort_unstable();
+                    for blob in blobs {
+                        if blob.tpe != blob_type {
+                            errors.push(CheckError::PackBlobTypesMismatch {
+                                id: p.id,
+                                blob_id: blob.id,
+                                blob_type: blob.tpe,
+                                expected: blob_type,
+                            });
+                        }
+
+                        if blob.location.offset != expected_offset {
+                            errors.push(CheckError::PackBlobOffsetMismatch {
+                                id: p.id,
+                                blob_id: blob.id,
+                                offset: blob.location.offset,
+                                expected: expected_offset,
+                            });
+                        }
+                        expected_offset += blob.location.length;
+                    }
                 }
-            }
-            Ok(())
-        },
-    )?;
+                Ok(())
+            },
+        )?;
     for error in errors {
         collector.add_error(error);
     }
@@ -563,7 +583,7 @@ fn check_packs<S: Open>(
     check_packs_list(be, &mut packs, collector)?;
     p.finish();
 
-    Ok((index_collector, packs))
+    Ok((index_collector, packs, marked))
 }
 
 // TODO: Add documentation
