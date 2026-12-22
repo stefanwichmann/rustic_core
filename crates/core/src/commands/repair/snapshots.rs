@@ -123,7 +123,10 @@ impl<I: ReadGlobalIndex> Visitor for RepairState<'_, I> {
                     warn!("file {}: contents are missing", node.name);
                     node.name += &self.opts.suffix;
                 } else if new_size != node.meta.size {
+                    // a corrected size is a change, so the tree holding it is saved, as
+                    // restic's repair saves a tree whose id changed
                     info!("file {}: corrected file size", node.name);
+                    file_changed = true;
                 }
                 node.content = Some(new_content);
                 node.meta.size = new_size;
@@ -239,7 +242,7 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 mod tests {
     use super::*;
     use crate::index::{
-        GlobalIndex,
+        GlobalIndex, ReadIndex,
         binarysorted::{IndexCollector, IndexType},
     };
 
@@ -263,6 +266,56 @@ mod tests {
                 assert_eq!(repaired_node.name, "corrupt_file.repaired");
                 assert_eq!(repaired_node.content, Some(Vec::new()));
                 assert_eq!(repaired_node.meta.size, 0);
+            }
+            _ => panic!("expected NodeAction::Node"),
+        }
+    }
+
+    /// A file whose size disagrees with its blobs is changed to the summed size, and the
+    /// change is reported, so its tree is saved.
+    #[test]
+    fn test_process_node_file_with_a_wrong_size_is_changed() {
+        use crate::{
+            blob::{BlobId, BlobLocation, BlobType},
+            repofile::indexfile::{IndexBlob, IndexPack},
+        };
+        let blob = BlobId::from(crate::Id::random());
+        let mut collector = IndexCollector::new(IndexType::Full);
+        collector.extend([IndexPack {
+            blobs: vec![IndexBlob {
+                id: blob,
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: 0,
+                    length: 38,
+                    uncompressed_length: None,
+                },
+            }],
+            ..Default::default()
+        }]);
+        let index = GlobalIndex::new_from_index(collector.into_index());
+        let opts = RepairSnapshotsOptions::default();
+        let mut state = RepairState::new(&opts, &index);
+        let length = u64::from(
+            index
+                .get_id(BlobType::Data, &blob)
+                .expect("the blob is indexed")
+                .data_length(),
+        );
+
+        let mut node = Node {
+            name: "sized_0".to_string(),
+            node_type: NodeType::File,
+            content: Some(vec![crate::blob::DataId::from(*blob)]),
+            ..Default::default()
+        };
+        node.meta.size = 0;
+
+        match state.process_node(&PathBuf::new(), node, TreeId::default()) {
+            NodeAction::Node(repaired_node, changed) => {
+                assert!(changed, "the corrected size is a change");
+                assert_eq!(repaired_node.name, "sized_0", "the file keeps its name");
+                assert_eq!(repaired_node.meta.size, length);
             }
             _ => panic!("expected NodeAction::Node"),
         }
