@@ -60,6 +60,7 @@ pub(crate) fn dump<S: IndexedFull>(
         .collect::<RusticResult<_>>()?;
 
     let be = repo.dbe();
+    let index = repo.index();
 
     // Read Concurrency: retrieving data
     let setup = thread_setup();
@@ -72,7 +73,7 @@ pub(crate) fn dump<S: IndexedFull>(
                 limit,
                 s,
                 setup.as_ref(),
-                |(ie, id): (&IndexEntry, &DataId)| ie.read_data(be, &BlobId::from(**id)),
+                |(ie, id): (&IndexEntry, &DataId)| index.read_blob(be, *ie, &BlobId::from(**id)),
             )
             .try_for_each(|res| write_blob(w, &res?))
     })
