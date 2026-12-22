@@ -33,5 +33,81 @@ CheckResults(
                 size: 15155,
             },
         ),
+        (
+            Error,
+            ErrorReadingPack {
+                id: PackId(
+                    f6a0bdd2515a5fc8d4253a4ba50abe03649d710cd2f6142837c86c760b94a43a,
+                ),
+                source: RusticError {
+                    kind: Backend,
+                    guidance: "Failed to read the exact length `{length}` of the file `{path}`. Please check the file and try again.",
+                    docs_url: None,
+                    error_code: None,
+                    ask_report: false,
+                    existing_issue_urls: [],
+                    new_issue_url: None,
+                    context: [
+                        (
+                            "path",
+                            "[repo]/data/f6a0bdd2515a5fc8d4253a4ba50abe03649d710cd2f6142837c86c760b94a43a",
+                        ),
+                        (
+                            "length",
+                            "2753",
+                        ),
+                    ],
+                    source: Some(
+                        Error {
+                            kind: UnexpectedEof,
+                            message: "failed to fill whole buffer",
+                        },
+                    ),
+                    severity: None,
+                    status: None,
+                    backtrace: Some(
+                        <disabled>,
+                    ),
+                },
+            },
+        ),
+        (
+            Error,
+            ErrorReadingPack {
+                id: PackId(
+                    f6a0bdd2515a5fc8d4253a4ba50abe03649d710cd2f6142837c86c760b94a43a,
+                ),
+                source: RusticError {
+                    kind: Backend,
+                    guidance: "Failed to read the exact length `{length}` of the file `{path}`. Please check the file and try again.",
+                    docs_url: None,
+                    error_code: None,
+                    ask_report: false,
+                    existing_issue_urls: [],
+                    new_issue_url: None,
+                    context: [
+                        (
+                            "path",
+                            "[repo]/data/f6a0bdd2515a5fc8d4253a4ba50abe03649d710cd2f6142837c86c760b94a43a",
+                        ),
+                        (
+                            "length",
+                            "221",
+                        ),
+                    ],
+                    source: Some(
+                        Error {
+                            kind: UnexpectedEof,
+                            message: "failed to fill whole buffer",
+                        },
+                    ),
+                    severity: None,
+                    status: None,
+                    backtrace: Some(
+                        <disabled>,
+                    ),
+                },
+            },
+        ),
     ],
 )

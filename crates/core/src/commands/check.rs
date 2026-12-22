@@ -307,13 +307,15 @@ pub(crate) fn check_repository<S: Open>(
 
     let index_be = GlobalIndex::new_from_index(index_collector.into_index());
 
-    let packs = check_trees(repo, be, &index_be, trees, &collector)
-        .map_err(|err| collector.add_error(CheckError::ErrorCheckingTrees { source: err }))
-        .unwrap_or_default();
+    if let Err(err) = check_trees(repo, be, &index_be, trees, &collector) {
+        collector.add_error(CheckError::ErrorCheckingTrees { source: err });
+    }
 
     if opts.read_data {
-        // the index yields its unmarked packs only; a marked pack that also holds blobs in use
-        // is read too, once
+        // Every indexed pack is read, and a subset is taken from all of them, as restic's
+        // `ReadPacks` over `GetPacks`: a pack no snapshot references, the copy of a blob held
+        // twice that no read picks, and a pack a prune marked all hold blobs a later backup
+        // may reuse. The index yields its unmarked packs only; a marked pack is read too, once.
         let index_packs: Vec<_> = index_be.into_index().into_iter().collect();
         let unmarked: BTreeSet<_> = index_packs.iter().map(|p| p.id).collect();
         let marked_packs = marked_packs
@@ -322,8 +324,7 @@ pub(crate) fn check_repository<S: Open>(
         let packs = index_packs
             .into_iter()
             .chain(marked_packs)
-            .filter(|p| !missing_packs.contains_key(&p.id))
-            .filter(|p| packs.contains(&p.id));
+            .filter(|p| !missing_packs.contains_key(&p.id));
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
         let packs = opts.read_data_subset.apply(packs);
@@ -691,14 +692,13 @@ fn check_trees<S: Open>(
     index: &impl ReadGlobalIndex,
     snap_trees: Vec<TreeId>,
     collector: &CheckResultsCollector,
-) -> RusticResult<BTreeSet<PackId>> {
-    let mut packs = BTreeSet::new();
+) -> RusticResult<()> {
     let p = repo.progress_counter("checking trees...");
     let mut tree_streamer = TreeStreamerOnce::new(be, index, snap_trees, p)?;
 
     for item in &mut tree_streamer {
         // A tree that fails to load is reported, and the walk goes on with every other tree,
-        // as restic's check does; the packs reached are still read.
+        // as restic's check does.
         let (path, tree) = match item {
             Ok(item) => item,
             Err(err) => {
@@ -727,16 +727,11 @@ fn check_trees<S: Open>(
                                 });
                             }
 
-                            match index.get_data(id) {
-                                None => {
-                                    collector.add_error(CheckError::FileBlobNotInIndex {
-                                        file: path.join(node.name()),
-                                        blob_id: *id,
-                                    });
-                                }
-                                Some(entry) => {
-                                    _ = packs.insert(entry.pack);
-                                }
+                            if index.get_data(id).is_none() {
+                                collector.add_error(CheckError::FileBlobNotInIndex {
+                                    file: path.join(node.name()),
+                                    blob_id: *id,
+                                });
                             }
                         }
                     },
@@ -752,17 +747,13 @@ fn check_trees<S: Open>(
                                 dir: path.join(node.name()),
                             });
                         }
-                        Some(id) => match index.get_tree(&id) {
-                            None => {
-                                collector.add_error(CheckError::SubTreeMissingInIndex {
-                                    dir: path.join(node.name()),
-                                    blob_id: id,
-                                });
-                            }
-                            Some(entry) => {
-                                _ = packs.insert(entry.pack);
-                            }
-                        }, // subtree is ok
+                        Some(id) if index.get_tree(&id).is_none() => {
+                            collector.add_error(CheckError::SubTreeMissingInIndex {
+                                dir: path.join(node.name()),
+                                blob_id: id,
+                            });
+                        }
+                        Some(_) => {} // subtree is ok
                     }
                 }
                 _ => {} // nothing to check
@@ -770,7 +761,7 @@ fn check_trees<S: Open>(
         }
     }
 
-    Ok(packs)
+    Ok(())
 }
 
 /// Check if a pack is valid

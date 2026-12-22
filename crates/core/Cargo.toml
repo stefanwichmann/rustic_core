@@ -118,7 +118,7 @@ xattr = "1"
 anyhow = { workspace = true }
 flate2 = "1.1.9"
 globset = "0.4.18"
-insta = { version = "1.46.3", features = ["redactions", "ron"] }
+insta = { version = "1.46.3", features = ["filters", "redactions", "ron"] }
 mockall = "0.15"
 pretty_assertions = "1.4.1"
 proptest = { version = "1.10.0", default-features = false, features = ["std"] }

@@ -82,5 +82,13 @@ CheckResults(
                 },
             },
         ),
+        (
+            Error,
+            PackHeaderMismatchIndex {
+                id: PackId(
+                    d9de8b055292fe3e5c3d0c91acafb0e6884d157e2bf5c1411b45e13877931cb7,
+                ),
+            },
+        ),
     ],
 )
