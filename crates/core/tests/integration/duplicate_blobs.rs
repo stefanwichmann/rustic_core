@@ -10,11 +10,12 @@ use std::{
 };
 
 use anyhow::Result;
+use bytes::Bytes;
 use rustic_backend::LocalBackend;
 use rustic_core::{
-    BackupOptions, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus, KeyOptions,
-    LocalDestination, LsOptions, OpenStatus, PathList, ReadBackend, Repository, RepositoryBackends,
-    RepositoryOptions, RestoreOptions, WriteBackend,
+    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, FileType, Id,
+    IndexedFullStatus, KeyOptions, LocalDestination, LsOptions, OpenStatus, PathList, ReadBackend,
+    Repository, RepositoryBackends, RepositoryOptions, RestoreOptions, RusticResult, WriteBackend,
     repofile::{BlobType, IndexFile, IndexPack, MasterKey, SnapshotFile},
 };
 use tempfile::{TempDir, tempdir};
@@ -193,5 +194,119 @@ fn a_tree_reads_from_its_intact_copy_when_the_picked_one_is_damaged() -> Result<
 
     let file = repo.node_from_path(dup.snapshot.tree, &dup.file())?;
     assert_eq!(file.meta.size, 65_536);
+    Ok(())
+}
+
+/// A backend that answers a range reaching past the end of a file with the bytes it has, as an
+/// HTTP server does.
+#[derive(Debug)]
+struct Clipping(Arc<LocalBackend>);
+
+impl ReadBackend for Clipping {
+    fn location(&self) -> String {
+        self.0.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        self.0.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.0.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> RusticResult<Bytes> {
+        let file = self.0.read_full(tpe, id)?;
+        let start = file.len().min(offset as usize);
+        let end = file.len().min(offset as usize + length as usize);
+        Ok(file.slice(start..end))
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.0.warmup_path(tpe, id)
+    }
+}
+
+impl WriteBackend for Clipping {
+    fn create(&self) -> RusticResult<()> {
+        self.0.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        self.0.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
+        self.0.remove(tpe, id, cacheable)
+    }
+}
+
+impl Duplicated {
+    /// Serves the repository by a backend that clips ranges.
+    fn clipping(mut self) -> Self {
+        self.backends = RepositoryBackends::new(Arc::new(Clipping(self.be.clone())), None);
+        self
+    }
+
+    /// Cuts a pack to half its bytes. The whole pack's bytes.
+    fn halve(&self, pack: &Id) -> Result<Bytes> {
+        let bytes = self.be.read_full(FileType::Pack, pack)?;
+        self.replace(pack, bytes.slice(..bytes.len() / 2))?;
+        Ok(bytes)
+    }
+
+    fn replace(&self, pack: &Id, bytes: Bytes) -> Result<()> {
+        self.be.remove(FileType::Pack, pack, false)?;
+        self.be
+            .write_bytes(FileType::Pack, pack, false, bytes.into())?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_restore_reads_the_intact_copy_when_a_server_answers_the_other_one_short() -> Result<()> {
+    let dup = Duplicated::new()?.clipping();
+    let repo = dup.open()?.to_indexed()?;
+    let (_, picked, other) = dup.data_copies(&repo)?;
+
+    // each in turn, as the restore's plan may pick another copy than the index gives first
+    for pack in [picked, other] {
+        let whole = dup.halve(&pack)?;
+        let target = tempdir()?;
+        assert_eq!(dup.restore(&repo, target.path())?, noise(1, 65_536));
+        dup.replace(&pack, whole)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_check_reports_a_truncated_pack_a_server_answers_short() -> Result<()> {
+    let dup = Duplicated::new()?.clipping();
+    let (_, picked, _) = dup.data_copies(&dup.open()?.to_indexed()?)?;
+    _ = dup.halve(&picked)?;
+
+    let results = dup.open()?.check(CheckOptions::default().read_data(true))?;
+
+    let reported = format!("{results:?}");
+    assert!(
+        reported.contains(&format!(
+            "ErrorReadingPack {{ id: PackId({}",
+            picked.to_hex().as_str()
+        )),
+        "the read of the truncated pack is not reported: {reported}"
+    );
     Ok(())
 }
