@@ -683,17 +683,17 @@ impl PrunePlan {
         // either wholly in it, or only its blobs are, which are then unused yet.
         let snap_trees = read_snapshot_trees(repo, be, &opts.ignore_snaps)?;
 
-        let mut index_files = Vec::new();
-
         let p = repo.progress_counter("reading index...");
-        let mut index_collector = IndexCollector::new(IndexType::OnlyTrees);
-
-        for index in be.stream_all::<IndexFile>(&p)? {
-            let (id, index) = index?;
-            index_collector.extend(index.clone().all_packs());
-
-            index_files.push((id, index));
-        }
+        // an index file replaced by another client meanwhile reads the index again
+        let (index_collector, index_files) = be.read_all_listed::<IndexFile, _>(
+            &p,
+            || (IndexCollector::new(IndexType::OnlyTrees), Vec::new()),
+            |(index_collector, index_files), id, index| {
+                index_collector.extend(index.clone().all_packs());
+                index_files.push((id, index));
+                Ok(())
+            },
+        )?;
         p.finish();
 
         let (used_ids, total_size) = {
@@ -1508,11 +1508,12 @@ fn read_snapshot_trees<S>(
         .map(SnapshotId::from)
         .filter(|id| !ignore_snaps.contains(&id))
         .collect();
+    // a snapshot forgotten by another client since the listing is left out
     let snap_trees: Vec<_> = be
-        .stream_list::<SnapshotFile>(list, &p)?
+        .read_list_but_removed::<SnapshotFile>(list, &p)?
         .into_iter()
-        .map_ok(|(_, snap)| snap.tree)
-        .try_collect()?;
+        .map(|(_, snap)| snap.tree)
+        .collect();
     p.finish();
     Ok(snap_trees)
 }
