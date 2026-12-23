@@ -1374,9 +1374,12 @@ struct PackInfo {
     /// What type of blobs are in the pack
     blob_type: BlobType,
     /// The number of used blobs in the pack
-    used_blobs: u16,
+    ///
+    /// Wide enough for any pack: rustic ends a pack at 10,000 blobs, but restic writes packs
+    /// of more than `u16::MAX`.
+    used_blobs: u32,
     /// The number of unused blobs in the pack
-    unused_blobs: u16,
+    unused_blobs: u32,
     /// The size of the used blobs in the pack
     used_size: u32,
     /// The size of the unused blobs in the pack
@@ -1670,6 +1673,40 @@ mod tests {
             without.stats.size_sum().unused_after_prune()
         );
         assert_eq!(with.stats.size_sum().marked_delete, 2_000_000);
+    }
+
+    /// A pack of more blobs than `u16::MAX`, as restic writes from many tiny files, is planned
+    /// by all of them: 65,536 used blobs are not none.
+    #[test]
+    fn a_pack_of_65536_used_blobs_is_kept() {
+        const BLOBS: u32 = u16::MAX as u32 + 1;
+        for unused in [0, BLOBS] {
+            let pack = data_pack(&vec![100; (BLOBS + unused) as usize]);
+            let used_ids = pack.blobs[..BLOBS as usize]
+                .iter()
+                .map(|blob| ((BlobType::Data, blob.id), 0))
+                .collect();
+            let existing_packs = BTreeMap::from([(pack.id, pack.pack_size())]);
+            let mut index = IndexFile::default();
+            index.add(pack);
+            let mut plan = PrunePlan::new(
+                used_ids,
+                existing_packs,
+                vec![(IndexId::from(Id::random()), index)],
+                PruneOptions::default().max_unused(LimitOption::Unlimited),
+                BlobTypeMap::from_fn(|_| PackSizer::fixed(4 * 1024 * 1024)),
+            );
+            plan.count_used_blobs();
+            plan.check().unwrap();
+            plan.decide_packs();
+            plan.decide_repack();
+            plan.check_existing_packs().unwrap();
+
+            assert_eq!(plan.stats.packs.unused, 0);
+            assert_eq!(plan.stats.blobs_sum().used, u64::from(BLOBS));
+            assert_eq!(plan.stats.blobs_sum().unused, u64::from(unused));
+            assert_eq!(plan.index_packs[0].to_do, PackToDo::Keep);
+        }
     }
 
     /// A data blob and a tree blob with one id (an empty directory's tree and
