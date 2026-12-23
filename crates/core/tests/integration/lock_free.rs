@@ -39,6 +39,10 @@ type TwoClients = (
 pub(super) struct Hooked {
     pub(super) inner: Arc<dyn WriteBackend>,
     after_list: Mutex<Option<(FileType, Hook)>>,
+    /// Runs before the packs are listed.
+    before_pack_list: Mutex<Option<Hook>>,
+    /// Runs before the first read of a part of a pack; every other such read waits for it.
+    before_pack_read: Mutex<Option<Hook>>,
     refuse_writes: Mutex<Option<FileType>>,
     /// Lists nothing and reads nothing, as a missing folder does.
     gone: AtomicBool,
@@ -59,6 +63,8 @@ impl Hooked {
         Arc::new(Self {
             inner,
             after_list: Mutex::new(None),
+            before_pack_list: Mutex::new(None),
+            before_pack_read: Mutex::new(None),
             refuse_writes: Mutex::new(None),
             gone: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -81,6 +87,11 @@ impl ReadBackend for Hooked {
     }
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        if tpe == FileType::Pack
+            && let Some(hook) = self.before_pack_list.lock().unwrap().take()
+        {
+            hook();
+        }
         if self.gone.load(Ordering::SeqCst) {
             return Ok(Vec::new());
         }
@@ -117,6 +128,15 @@ impl ReadBackend for Hooked {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
+        if tpe == FileType::Pack
+            && let Some(hook) = self.before_pack_read.lock().unwrap().take()
+        {
+            hook();
+        }
+        // the storage panics on a file it does not hold
+        if !self.inner.list(tpe)?.contains(id) {
+            return Err(RusticError::new(ErrorKind::Backend, "file not found"));
+        }
         self.inner.read_partial(tpe, id, cacheable, offset, length)
     }
 
@@ -308,6 +328,113 @@ fn check_survives_an_index_file_replaced_after_the_listing() -> Result<()> {
         Err(err) => panic!("check fails: {}", err.display_log()),
     };
     assert!(results.is_ok().is_ok(), "{results:?}");
+    Ok(())
+}
+
+/// Marks the packs only the first backup uses for deletion, and returns a hook that deletes them
+/// as a prune past the deletion window does.
+fn delete_marked_packs(second: Repository<OpenStatus>) -> Result<Hook> {
+    let snapshots = second.get_all_snapshots()?;
+    second.delete_snapshots(&[snapshots[0].id])?;
+    let opts = PruneOptions::default();
+    second.prune(&opts, second.prune_plan(&opts)?)?;
+    Ok(Box::new(move || {
+        let opts = PruneOptions::default().keep_marked(jiff::Span::new());
+        let plan = second.prune_plan(&opts).expect("the second client's plan");
+        second
+            .prune(&opts, plan)
+            .expect("the second client's prune");
+    }))
+}
+
+/// Packs another client's prune deletes after check read the index are no damage, whether they are
+/// gone when check lists the packs or only when it reads them.
+#[test]
+fn check_passes_beside_a_prune_that_deletes_marked_packs() -> Result<()> {
+    for while_reading in [false, true] {
+        let (hooked, first, second, _) = two_clients(&["a", "b"])?;
+        let packs = hooked.inner.list(FileType::Pack)?.len();
+        let hook = delete_marked_packs(second)?;
+        assert_eq!(hooked.inner.list(FileType::Pack)?.len(), packs);
+        let slot = if while_reading {
+            &hooked.before_pack_read
+        } else {
+            &hooked.before_pack_list
+        };
+        *slot.lock().unwrap() = Some(hook);
+
+        let results = first.check(CheckOptions::default().read_data(true))?;
+
+        assert!(hooked.inner.list(FileType::Pack)?.len() < packs);
+        assert!(
+            results.0.is_empty(),
+            "while reading {while_reading}: {results:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A pack that vanishes while the index still names it is missing, and so is every pack of a
+/// repository that is no longer there.
+#[test]
+fn check_reports_packs_that_vanish_without_a_prune() -> Result<()> {
+    for (gone, while_reading) in [(false, false), (false, true), (true, false)] {
+        let (hooked, first, _, _) = two_clients(&["a"])?;
+        let storage = hooked.inner.clone();
+        let hook: Hook = if gone {
+            let hooked = hooked.clone();
+            Box::new(move || hooked.gone.store(true, Ordering::SeqCst))
+        } else {
+            Box::new(move || {
+                for id in storage.list(FileType::Pack).expect("list the packs") {
+                    storage
+                        .remove(FileType::Pack, &id, false)
+                        .expect("remove a pack");
+                }
+            })
+        };
+        let slot = if while_reading {
+            &hooked.before_pack_read
+        } else {
+            &hooked.before_pack_list
+        };
+        *slot.lock().unwrap() = Some(hook);
+
+        let results = first.check(CheckOptions::default().read_data(true))?;
+
+        assert!(
+            results.is_ok().is_err(),
+            "gone {gone}, while reading {while_reading}: {results:?}"
+        );
+        let expected = if while_reading {
+            "ErrorReadingPack"
+        } else {
+            "NoPack"
+        };
+        assert!(format!("{results:?}").contains(expected), "{results:?}");
+    }
+    Ok(())
+}
+
+/// An index file another client replaces while check compares the cache with the repository is no
+/// damage.
+#[test]
+fn check_of_the_cache_survives_an_index_file_replaced_after_the_listing() -> Result<()> {
+    let (hooked, _, second, key) = two_clients(&["a", "b"])?;
+    let cache = tempdir()?;
+    let first = Repository::new(
+        &RepositoryOptions::default().cache_dir(cache.path().to_path_buf()),
+        &RepositoryBackends::new(hooked.clone(), None),
+    )?
+    .open(&Credentials::Masterkey(key))?
+    .to_indexed()?
+    .drop_index();
+    rewrite_index_after_listing(&hooked, second);
+
+    let results = first.check(CheckOptions::default())?;
+
+    assert!(hooked.after_list.lock().unwrap().is_none());
+    assert!(results.0.is_empty(), "{results:?}");
     Ok(())
 }
 

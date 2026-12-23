@@ -224,6 +224,7 @@ pub struct CheckOptions {
 /// # Panics
 ///
 // TODO: Add panics
+#[allow(clippy::too_many_lines)]
 pub(crate) fn check_repository<S: Open>(
     repo: &Repository<S>,
     opts: CheckOptions,
@@ -254,7 +255,7 @@ pub(crate) fn check_repository<S: Open>(
             _ = be.list_with_size(file_type)?;
 
             let p = repo.progress_bytes(&format!("checking {file_type:?} in cache..."));
-            check_cache_files(
+            let unread = check_cache_files(
                 &pool,
                 cache,
                 raw_be,
@@ -263,6 +264,20 @@ pub(crate) fn check_repository<S: Open>(
                 &p,
                 &collector,
             )?;
+            // a snapshot another client forgot or an index file it replaced meanwhile is no damage
+            report_unread(
+                unread,
+                || {
+                    be.list_after_failure(file_type)
+                        .map(|ids| ids.into_iter().collect())
+                },
+                |id, source| CheckError::ErrorReadingFile {
+                    id,
+                    file_type,
+                    source,
+                },
+                &collector,
+            );
         }
     }
 
@@ -293,7 +308,7 @@ pub(crate) fn check_repository<S: Open>(
 
         if !opts.trust_cache {
             let p = repo.progress_bytes("checking packs in cache...");
-            check_cache_files(
+            let unread = check_cache_files(
                 &pool,
                 cache,
                 raw_be,
@@ -302,6 +317,16 @@ pub(crate) fn check_repository<S: Open>(
                 &p,
                 &collector,
             )?;
+            report_unread(
+                unread,
+                || packs_indexed_now(be).map(|packs| packs.into_iter().map(|id| *id).collect()),
+                |id, source| CheckError::ErrorReadingFile {
+                    id,
+                    file_type: FileType::Pack,
+                    source,
+                },
+                &collector,
+            );
         }
     }
 
@@ -338,18 +363,80 @@ pub(crate) fn check_repository<S: Open>(
         let p = repo.progress_bytes("reading pack data...");
         p.set_length(total_pack_size);
 
+        let unread = Mutex::new(Vec::new());
         pool.install(|| {
             packs.into_par_iter().for_each(|pack| {
                 let id = pack.id;
-                if let Err(err) = check_pack(be, pack, &p, &collector) {
+                if let Err(err) = check_pack(be, pack, &p, &unread, &collector) {
                     collector.add_error(CheckError::ErrorCheckingPack { id, source: err });
                 }
             })
         });
+        // reading takes hours, in which another client's prune may delete a pack it marked
+        report_unread(
+            unread.into_inner().unwrap(),
+            || packs_indexed_now(be),
+            |id, source| CheckError::ErrorReadingPack { id, source },
+            &collector,
+        );
         p.finish();
     }
 
     Ok(collector.into_check_results())
+}
+
+/// The packs the index names now, read anew, or `None` if it does not tell.
+///
+/// Another client's prune removes the index files naming a pack before it deletes the pack, so a
+/// pack that is gone and still named afterwards is missing, and one no longer named was deleted
+/// by a prune. An index that cannot be read, or one of a repository that is not there, tells
+/// nothing.
+fn packs_indexed_now(be: &impl DecryptReadBackend) -> Option<BTreeSet<PackId>> {
+    let packs = be.read_all_listed::<IndexFile, _>(
+        &Progress::hidden(),
+        BTreeSet::new,
+        |packs, _, index| {
+            packs.extend(index.all_packs().map(|pack| pack.id));
+            Ok(())
+        },
+    );
+    match packs {
+        // the listing also tells whether the repository is still there
+        Ok(packs) => be.list_after_failure(FileType::Index).map(|_| packs),
+        Err(err) => {
+            warn!("reading the index again fails: {}", err.display_log());
+            None
+        }
+    }
+}
+
+/// Adds the files that failed to read to the errors found, but not those another client removed
+/// meanwhile.
+///
+/// # Arguments
+///
+/// * `unread` - The files that failed to read, and why
+/// * `present` - The files the repository still has, or `None` if that cannot be told; asked for
+///   only if a file failed to read
+/// * `error` - The error to add for a file
+/// * `collector` - The errors found
+fn report_unread<T: Ord + Debug>(
+    unread: Vec<(T, Box<RusticError>)>,
+    present: impl FnOnce() -> Option<BTreeSet<T>>,
+    error: impl Fn(T, Box<RusticError>) -> CheckError,
+    collector: &CheckResultsCollector,
+) {
+    if unread.is_empty() {
+        return;
+    }
+    let present = present();
+    for (id, source) in unread {
+        if present.as_ref().is_none_or(|present| present.contains(&id)) {
+            collector.add_error(error(id, source));
+        } else {
+            debug!("{id:?} was removed by another client while it was checked");
+        }
+    }
 }
 
 /// Checks if all files in the backend are also in the hot backend
@@ -415,7 +502,11 @@ fn check_hot_files(
 ///
 /// # Errors
 ///
-/// * If a file is missing or has a different size
+/// * If the files of the cache cannot be listed
+///
+/// # Returns
+///
+/// The files that could not be read from the backend, and why
 fn check_cache_files(
     pool: &ConcurrencyPool,
     cache: &Cache,
@@ -424,20 +515,21 @@ fn check_cache_files(
     file_type: FileType,
     p: &Progress,
     collector: &CheckResultsCollector,
-) -> RusticResult<()> {
+) -> RusticResult<Vec<(Id, Box<RusticError>)>> {
     let files = cache.list_with_size(file_type)?;
+    let unread = Mutex::new(Vec::new());
 
     if files.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let total_size: u64 = files.values().map(|size| u64::from(*size)).sum();
     p.set_length(total_size);
 
     pool.install(|| {
-        files
-            .into_par_iter()
-            .for_each_with((cache, be, p), |(cache, be, p), (id, size)| {
+        files.into_par_iter().for_each_with(
+            (cache, be, p, &unread),
+            |(cache, be, p, unread), (id, size)| {
                 // CPU Concurrency: This pool is sized for any read limit, but
                 // if the repository is local (or just fast) it mostly just ends
                 // up processing raw data and needs to follow any CPU limit too.
@@ -455,13 +547,7 @@ fn check_cache_files(
                             source: err,
                         });
                     }
-                    (_, Err(err)) => {
-                        collector.add_error(CheckError::ErrorReadingFile {
-                            id,
-                            file_type,
-                            source: err,
-                        });
-                    }
+                    (_, Err(err)) => unread.lock().unwrap().push((id, err)),
                     (Ok(Some(data_cached)), Ok(data)) if data_cached != data => {
                         collector.add_error(CheckError::CacheMismatch { id, file_type });
                     }
@@ -469,11 +555,12 @@ fn check_cache_files(
                 }
 
                 p.inc(u64::from(size));
-            });
+            },
+        );
     });
 
     p.finish();
-    Ok(())
+    Ok(unread.into_inner().unwrap())
 }
 
 // IndexPacks is a Map of all packs from the index with information about size (u32) and whether they are marked-to-delete (bool)
@@ -496,7 +583,7 @@ type IndexPacks = BTreeMap<PackId, (u32, IndexMarkType)>;
 /// # Returns
 ///
 /// The index collector, holding the marked packs as the fallback every other read uses, the
-/// packs found missing, and the marked packs, which the collector's index does not yield as packs
+/// packs that are gone, whether missing or deleted by another client's prune, and the marked packs, which the collector's index does not yield as packs
 fn check_packs<S: Open>(
     repo: &Repository<S>,
     be: &impl DecryptReadBackend,
@@ -597,13 +684,13 @@ fn check_packs<S: Open>(
 ///
 /// * `be` - The backend to check
 /// * `concurrency` - The limits of the repository
-/// * `packs` - The packs to check
+/// * `packs` - The packs to check, of which those that are gone are left
 ///
 /// # Errors
 ///
 /// * If a pack is missing or has a different size
 fn check_packs_list(
-    be: &impl ReadBackend,
+    be: &impl DecryptReadBackend,
     packs: &mut IndexPacks,
     collector: &CheckResultsCollector,
 ) -> RusticResult<()> {
@@ -624,12 +711,20 @@ fn check_packs_list(
         }
     }
 
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let indexed = packs_indexed_now(be);
     for (id, (size, mark)) in packs {
-        collector.add_error(CheckError::NoPack {
-            id: *id,
-            mark: *mark,
-            size: *size,
-        });
+        if indexed.as_ref().is_none_or(|indexed| indexed.contains(id)) {
+            collector.add_error(CheckError::NoPack {
+                id: *id,
+                mark: *mark,
+                size: *size,
+            });
+        } else {
+            debug!("pack {id} was deleted by another client's prune since the index was read");
+        }
     }
     Ok(())
 }
@@ -773,8 +868,9 @@ fn check_trees<S: Open>(
 ///
 /// * `be` - The backend to use
 /// * `index_pack` - The pack to check
-/// * `data` - The data of the pack
 /// * `p` - The progress bar to use
+/// * `unread` - Where to add the pack if reading it fails, and why
+/// * `collector` - The errors found
 ///
 /// # Errors
 ///
@@ -787,6 +883,7 @@ fn check_pack(
     be: &impl DecryptReadBackend,
     index_pack: IndexPack,
     p: &Progress,
+    unread: &Mutex<Vec<(PackId, Box<RusticError>)>>,
     collector: &CheckResultsCollector,
 ) -> RusticResult<()> {
     let id = index_pack.id;
@@ -808,7 +905,7 @@ fn check_pack(
         {
             Ok(data) => data,
             Err(err) => {
-                collector.add_error(CheckError::ErrorReadingPack { id, source: err });
+                unread.lock().unwrap().push((id, err));
                 continue;
             }
         };
@@ -847,7 +944,7 @@ fn check_pack(
     ) {
         Ok(data) => data,
         Err(err) => {
-            collector.add_error(CheckError::ErrorReadingPack { id, source: err });
+            unread.lock().unwrap().push((id, err));
             return Ok(());
         }
     };
