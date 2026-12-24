@@ -152,6 +152,35 @@ pub enum LocalDestinationErrorKind {
     },
 }
 
+impl LocalDestinationErrorKind {
+    /// The operating system's error number, if one of its answers is the cause.
+    pub(crate) fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            #[cfg(not(windows))]
+            Self::FromErrnoError(errno) => Some(*errno as i32),
+            #[cfg(not(any(windows, target_os = "openbsd")))]
+            Self::ListingXattrsFailed { source, .. }
+            | Self::SettingXattrFailed { source, .. }
+            | Self::GettingXattrFailed { source, .. } => source.raw_os_error(),
+            #[cfg(not(windows))]
+            Self::SymlinkingFailed { source, .. } | Self::SettingFilePermissionsFailed(source) => {
+                source.raw_os_error()
+            }
+            Self::DirectoryCreationFailed(source)
+            | Self::DirectoryRemovalFailed(source)
+            | Self::FileRemovalFailed(source)
+            | Self::SettingTimeMetadataFailed(source)
+            | Self::OpeningFileFailed(source)
+            | Self::SettingFileLengthFailed(source)
+            | Self::CouldNotSeekToPositionInFile(source)
+            | Self::CouldNotWriteToBuffer(source)
+            | Self::ReadingExactLengthOfFileFailed(source)
+            | Self::HardLinkingFailed { source, .. } => source.raw_os_error(),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) type LocalDestinationResult<T> = Result<T, LocalDestinationErrorKind>;
 
 #[derive(Clone, Debug)]
@@ -163,6 +192,38 @@ pub struct LocalDestination {
     is_file: bool,
     /// An application's own observer of the files a restore finishes.
     file_restored: Option<FileRestored>,
+    /// An application's own observer of the metadata a restore could not set.
+    metadata_failed: Option<MetadataFailed>,
+}
+
+/// The step of setting an entry's metadata that failed, see
+/// [`LocalDestination::with_metadata_failed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MetadataStep {
+    /// Creating a symbolic link, device, pipe or socket.
+    SpecialFile,
+    /// Setting the owning user and group.
+    Ownership,
+    /// Setting the mode bits.
+    Permissions,
+    /// Setting the extended attributes.
+    ExtendedAttributes,
+    /// Setting the modification and access times.
+    Times,
+}
+
+/// An application's own observer of the metadata a restore could not set, see
+/// [`LocalDestination::with_metadata_failed`].
+#[derive(Clone)]
+struct MetadataFailed(Arc<MetadataObserver>);
+
+type MetadataObserver = dyn Fn(&Path, MetadataStep, Option<i32>) + Send + Sync;
+
+impl std::fmt::Debug for MetadataFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MetadataFailed")
+    }
 }
 
 /// An application's own observer of the files a restore finishes, see
@@ -197,6 +258,33 @@ impl LocalDestination {
     pub(crate) fn file_restored(&self, item: &Path) {
         if let Some(FileRestored(observer)) = &self.file_restored {
             observer(item);
+        }
+    }
+
+    /// Calls `observer` for each step of setting an entry's metadata that failed in a restore
+    /// into this destination, with the entry's path relative to the destination, the step, and
+    /// the operating system's error number, if its answer is the cause.
+    ///
+    /// The restore logs such a failure and goes on, so an application can so tell its user which
+    /// entries lack what, and why.
+    #[must_use]
+    pub fn with_metadata_failed(
+        mut self,
+        observer: impl Fn(&Path, MetadataStep, Option<i32>) + Send + Sync + 'static,
+    ) -> Self {
+        self.metadata_failed = Some(MetadataFailed(Arc::new(observer)));
+        self
+    }
+
+    /// Reports to the observer, if there is one, that `step` failed for `item` with `err`.
+    pub(crate) fn metadata_failed(
+        &self,
+        item: &Path,
+        step: MetadataStep,
+        err: &LocalDestinationErrorKind,
+    ) {
+        if let Some(MetadataFailed(observer)) = &self.metadata_failed {
+            observer(item, step, err.raw_os_error());
         }
     }
 
@@ -246,6 +334,7 @@ impl LocalDestination {
             path,
             is_file,
             file_restored: None,
+            metadata_failed: None,
         })
     }
 

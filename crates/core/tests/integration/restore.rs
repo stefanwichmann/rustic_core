@@ -10,8 +10,8 @@ use tempfile::tempdir;
 
 use rustic_core::{
     BackupOptions, ConfigOptions, Credentials, FileType, IndexedFull, KeyOptions, LocalDestination,
-    LsOptions, PathList, ReadBackend, Repository, RepositoryBackends, RepositoryOptions,
-    RestoreOptions, WriteBackend,
+    LsOptions, MetadataStep, PathList, ReadBackend, Repository, RepositoryBackends,
+    RepositoryOptions, RestoreOptions, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -400,6 +400,53 @@ fn test_restore_writes_the_content_of_a_size_0_node_over_an_empty_file(
     assert!(
         kept_empty.is_empty(),
         "the empty file was kept with {kept_empty:?}"
+    );
+    Ok(())
+}
+
+/// A destination's observer hears of each step of an entry's metadata that failed, with the
+/// operating system's error number, and of nothing where all was set.
+#[cfg(target_os = "macos")]
+#[rstest]
+fn test_restore_reports_metadata_it_could_not_set(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let repo = backup_hello(set_up_repo?)?;
+    let restore = |dir: &std::path::Path| -> Result<Vec<(PathBuf, MetadataStep, Option<i32>)>> {
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let dest =
+            LocalDestination::new(dir.to_str().unwrap(), true, false)?.with_metadata_failed({
+                let reported = Arc::clone(&reported);
+                move |path, step, errno| {
+                    reported
+                        .lock()
+                        .unwrap()
+                        .push((path.to_path_buf(), step, errno));
+                }
+            });
+        let opts = RestoreOptions::default().no_ownership(true);
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        repo.restore(plan, &opts, ls, &dest)?;
+        let reported = reported.lock().unwrap().clone();
+        Ok(reported)
+    };
+
+    let dir = tempdir()?;
+    assert_eq!(restore(dir.path())?, []);
+
+    let file = dir.path().join("a.txt");
+    let mode = fs::metadata(&file)?.permissions().mode() & 0o7777;
+    fs::set_permissions(&file, fs::Permissions::from_mode(mode ^ 0o040))?;
+    let flag = |flag: &str| Command::new("chflags").arg(flag).arg(&file).status();
+    assert!(flag("uchg")?.success());
+    let reported = restore(dir.path());
+    assert!(flag("nouchg")?.success());
+    // EPERM
+    assert_eq!(
+        reported?,
+        [(PathBuf::from("a.txt"), MetadataStep::Permissions, Some(1))]
     );
     Ok(())
 }

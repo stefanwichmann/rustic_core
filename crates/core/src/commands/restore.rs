@@ -24,7 +24,7 @@ use crate::{
     backend::{
         FileType, ReadBackend,
         decrypt::DecryptReadBackend,
-        local_destination::{LocalDestination, LocalDestinationErrorKind},
+        local_destination::{LocalDestination, LocalDestinationErrorKind, MetadataStep},
         node::{Node, NodeType},
     },
     blob::{BlobId, BlobLocation, BlobLocations, BlobType, DataId},
@@ -499,28 +499,33 @@ pub(crate) fn set_metadata(
     node: &Node,
 ) {
     debug!("setting metadata for {}", path.display());
+    let failed = |step, err: &LocalDestinationErrorKind, what| {
+        warn!("restore {}: {what} failed.", path.display());
+        dest.metadata_failed(path, step, err);
+    };
     dest.create_special(path, node)
-        .unwrap_or_else(|_| warn!("restore {}: creating special file failed.", path.display()));
+        .unwrap_or_else(|err| failed(MetadataStep::SpecialFile, &err, "creating special file"));
     match (opts.no_ownership, opts.numeric_id) {
         (true, _) => {}
         (false, true) => dest
             .set_uid_gid(path, &node.meta)
-            .unwrap_or_else(|_| warn!("restore {}: setting UID/GID failed.", path.display())),
+            .unwrap_or_else(|err| failed(MetadataStep::Ownership, &err, "setting UID/GID")),
         (false, false) => dest
             .set_user_group(path, &node.meta)
-            .unwrap_or_else(|_| warn!("restore {}: setting User/Group failed.", path.display())),
+            .unwrap_or_else(|err| failed(MetadataStep::Ownership, &err, "setting User/Group")),
     }
     dest.set_permission(path, node)
-        .unwrap_or_else(|_| warn!("restore {}: chmod failed.", path.display()));
+        .unwrap_or_else(|err| failed(MetadataStep::Permissions, &err, "chmod"));
     dest.set_extended_attributes(path, &node.meta.extended_attributes)
-        .unwrap_or_else(|_| {
-            warn!(
-                "restore {}: setting extended attributes failed.",
-                path.display()
+        .unwrap_or_else(|err| {
+            failed(
+                MetadataStep::ExtendedAttributes,
+                &err,
+                "setting extended attributes",
             );
         });
     dest.set_times(path, &node.meta)
-        .unwrap_or_else(|_| warn!("restore {}: setting file times failed.", path.display()));
+        .unwrap_or_else(|err| failed(MetadataStep::Times, &err, "setting file times"));
 }
 
 /// The files a blob is written to, each by its index and the offset in it.
