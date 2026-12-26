@@ -355,12 +355,9 @@ impl ReadBackend for RestBackend {
                     .header("Accept", "application/vnd.x.restic.rest.v2")
                     .send()
                     .await?;
-                // A server answers 404 for a folder it does not have, which holds
-                // nothing, as restic reads it and as the local backend reads a
-                // missing folder.
-                if response.status() == StatusCode::NOT_FOUND {
-                    return Ok(Vec::new());
-                }
+                // A 404 fails the listing: it says that the server lacks the folder, but
+                // rest-server also answers it when a file goes while it lists, removed or
+                // renamed after its upload (restic/rest-server#436).
                 let list = successful(response)?
                     .json::<Option<Vec<ListEntry>>>() // use Option to  handle null json value
                     .await?
@@ -918,6 +915,23 @@ mod tests {
         let listed = backend.list_with_size(FileType::Config);
         assert!(listed.is_err(), "{listed:?}");
         assert_eq!(received.try_iter().count(), 1, "a 403 is not retried");
+    }
+
+    // rest-server answers 404 also when a file goes while it lists a folder, so the answer
+    // does not say that the folder holds nothing.
+    #[test]
+    fn a_listing_answered_404_fails() {
+        let (addr, _received) = serve_in_turn(vec!["404 Not Found"]);
+        let backend = RestBackend::new(format!("http://{addr}/"), BTreeMap::new()).unwrap();
+        for tpe in [
+            FileType::Key,
+            FileType::Snapshot,
+            FileType::Index,
+            FileType::Pack,
+        ] {
+            let listed = backend.list_with_size(tpe);
+            assert!(listed.is_err(), "{tpe:?}: {listed:?}");
+        }
     }
 
     #[test]
