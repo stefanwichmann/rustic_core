@@ -426,3 +426,36 @@ fn test_backup_stores_the_size_read_of_a_file_that_changes_while_read() -> Resul
     assert_eq!(wrong, 0, "snapshots whose size is not the content's");
     Ok(())
 }
+
+/// A backup given the snapshots takes its parent from them, the latest of its group, and reads
+/// none from the repository.
+#[rstest]
+fn test_backup_takes_its_parent_from_the_snapshots_given(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("file"), "content")?;
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default();
+    let first = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let second = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let mut other_group = second.clone();
+    other_group.hostname = "another-host".to_string();
+    let parents_from = |snapshots: Vec<SnapshotFile>| -> Result<Vec<_>> {
+        let opts = opts
+            .clone()
+            .dry_run(true)
+            .parent_opts(ParentOptions::default().snapshots(Some(snapshots)));
+        let snap = repo.backup(&opts, &paths, SnapshotFile::default())?;
+        Ok(snap.get_parents().to_vec())
+    };
+
+    let both = vec![second.clone(), first.clone()];
+    assert_eq!(parents_from(both)?, [second.id], "the latest");
+    assert_eq!(parents_from(vec![first.clone()])?, [first.id], "none read");
+    let others = vec![first.clone(), other_group];
+    assert_eq!(parents_from(others)?, [first.id], "of the group");
+    assert_eq!(parents_from(Vec::new())?, [], "none given");
+    Ok(())
+}
