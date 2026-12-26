@@ -298,10 +298,10 @@ pub(crate) fn check_repository<S: Open>(
             // don't read missing packs
             .filter(|p| !missing_packs.contains_key(&p.id))
             // only read relevant packs
-            // a pack listed multiple times is only read once by either using `read_packs` or by removing from `packs`
+            // a pack listed multiple times is only read once by removing from `packs` and using `read_packs`
             .filter(|p| {
-                (opts.read_data_unused && !p.blobs.is_empty() && read_packs.insert(p.id))
-                    || packs.remove(&p.id)
+                (!opts.read_data_unused && packs.remove(&p.id))
+                    || (opts.read_data_unused && !p.blobs.is_empty() && read_packs.insert(p.id))
             });
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
