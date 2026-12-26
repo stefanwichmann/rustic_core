@@ -57,6 +57,16 @@ pub struct ParentOptions {
     #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::append))]
     pub parents: Vec<String>,
 
+    /// The snapshots to take the parent from, for an application that has read them: the latest
+    /// one of the group. The repository's snapshots are then not read, and `parents` is not used.
+    ///
+    /// The search in the repository goes on without a parent when it cannot read the snapshots;
+    /// an application that reads them itself decides that on its own.
+    #[cfg_attr(feature = "clap", clap(skip))]
+    #[serde(skip)]
+    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
+    pub snapshots: Option<Vec<SnapshotFile>>,
+
     /// Skip writing of snapshot if nothing changed w.r.t. the parent snapshot.
     #[cfg_attr(feature = "clap", clap(long))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
@@ -101,6 +111,14 @@ impl ParentOptions {
         let group = SnapshotGroup::from_snapshot(snap, self.group_by.unwrap_or_default());
         let parent = if self.force {
             Vec::new()
+        } else if let Some(snapshots) = &self.snapshots {
+            snapshots
+                .iter()
+                .filter(|snap| group.matches(snap))
+                .max_by(|a, b| a.time.cmp(&b.time))
+                .cloned()
+                .into_iter()
+                .collect()
         } else if self.parents.is_empty() {
             // get suitable snapshot group from snapshot and opts.group_by. This is used to filter snapshots for the parent detection
             SnapshotFile::latest(
