@@ -53,3 +53,18 @@ fn test_log_output_passes(error: Box<RusticError>) {
 fn test_log_output_minimal_passes(minimal_error: Box<RusticError>) {
     insta::assert_snapshot!(minimal_error.display_log());
 }
+
+#[rstest]
+#[allow(clippy::boxed_local)]
+fn test_message_is_the_displayed_message_section(minimal_error: Box<RusticError>) {
+    let message = minimal_error.message();
+    assert_eq!(
+        message,
+        "A file could not be read, make sure the file at `/path/to/file` is existing and readable by the system."
+    );
+    assert!(
+        minimal_error
+            .to_string()
+            .contains(&format!("\nMessage:\n{message}\n"))
+    );
+}

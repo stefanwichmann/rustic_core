@@ -377,6 +377,18 @@ impl RusticError {
             .find_map(|(k, v)| (k == key).then_some(v.as_str()))
     }
 
+    /// The error message with guidance, its placeholders filled in from the context.
+    ///
+    /// This is the text [`Display`] writes below `Message:`, without the details it adds.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let mut guidance = self.guidance.to_string();
+        for (key, value) in &self.context {
+            guidance = guidance.replace(&("{".to_owned() + key + "}"), value);
+        }
+        guidance
+    }
+
     /// Returns a String representation for logging purposes.
     ///
     /// This is a more concise version of the error message.
