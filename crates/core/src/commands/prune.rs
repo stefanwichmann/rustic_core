@@ -677,8 +677,6 @@ impl PrunePlan {
             .attach_context("config_version", version.to_string()));
         }
 
-        let mut index_files = Vec::new();
-
         // The snapshots are read before the index: a backup writes its index files
         // before its snapshot, so every blob a snapshot read here references is in an
         // index file listed below. A backup that finishes during the index read is
@@ -1689,10 +1687,9 @@ mod tests {
         const BLOBS: u32 = u16::MAX as u32 + 1;
         for unused in [0, BLOBS] {
             let pack = data_pack(&vec![100; (BLOBS + unused) as usize]);
-            let used_ids = pack.blobs[..BLOBS as usize]
-                .iter()
-                .map(|blob| ((BlobType::Data, blob.id), 0))
-                .collect();
+            let mut used_ids = UsedBlobs::default();
+            used_ids[BlobType::Data]
+                .extend(pack.blobs[..BLOBS as usize].iter().map(|blob| (blob.id, 0)));
             let existing_packs = BTreeMap::from([(pack.id, pack.pack_size())]);
             let mut index = IndexFile::default();
             index.add(pack);

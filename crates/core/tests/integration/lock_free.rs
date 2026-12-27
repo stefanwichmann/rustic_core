@@ -14,10 +14,10 @@ use bytes::Bytes;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, FileType, Id,
+    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, FileType, Id,
     IndexedFullStatus, KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend,
-    RepairIndexOptions, Repository, RepositoryBackends, RepositoryOptions, RusticResult,
-    WriteBackend,
+    RepairIndexOptions, Repository, RepositoryBackends, RepositoryOptions, RusticError,
+    RusticResult, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;

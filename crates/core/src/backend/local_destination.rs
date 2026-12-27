@@ -456,7 +456,7 @@ impl LocalDestination {
             // modification time already matches is left as it is, its access time included.
             if fs::symlink_metadata(&filename)
                 .and_then(|found| found.modified())
-                .is_ok_and(|found| found == SystemTime::from(mtime))
+                .is_ok_and(|found| SystemTime::try_from(mtime).is_ok_and(|mtime| found == mtime))
             {
                 return Ok(());
             }

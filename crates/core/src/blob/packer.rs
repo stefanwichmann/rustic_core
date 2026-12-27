@@ -573,7 +573,9 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         uncompressed_length: Option<NonZeroU32>,
     ) -> RusticResult<()> {
         // The set first: a blob leaves it only once the indexer holds it.
-        if self.writing.lock().unwrap().contains(id) || self.indexer.read().unwrap().has(id) {
+        if self.writing.lock().unwrap().contains(id)
+            || self.indexer.read().unwrap().has(self.basic.blob_type, id)
+        {
             return Ok(());
         }
         self.basic
@@ -1691,7 +1693,7 @@ mod tests {
             // until one has moved through and its pack write started
             for seed in 0.. {
                 add_blob_filling_a_pack(&packer, seed);
-                thread::sleep(Duration::from_millis(10));
+                sleep(Duration::from_millis(10));
                 if backend.pack_writes_started.load(Ordering::SeqCst) > 0 {
                     break;
                 }
