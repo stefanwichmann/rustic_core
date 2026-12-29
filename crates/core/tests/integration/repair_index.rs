@@ -146,6 +146,64 @@ fn test_repair_index_read_all_replaces_the_index() -> Result<()> {
     Ok(())
 }
 
+/// After the whole index is lost, every pack is live again, so the repository checks clean.
+#[test]
+fn test_repair_index_restores_a_lost_index() -> Result<()> {
+    let (be, repo) = repository_with_two_index_files()?;
+    for id in index_ids(&be)? {
+        be.remove(FileType::Index, &id, true)?;
+    }
+
+    repo.repair_index(&RepairIndexOptions::default(), false)?;
+
+    let mut packs = 0;
+    for file in repo.stream_files::<IndexFile>()? {
+        let index = file?.1;
+        packs += index.packs.len();
+        assert_eq!(index.packs.len(), index.len(), "no pack is marked");
+    }
+    assert_eq!(packs, be.list_with_size(FileType::Pack)?.len());
+    repo.check(CheckOptions::default().read_data(true))?
+        .is_ok()?;
+    Ok(())
+}
+
+/// A backup using a checked index stores the blobs of a pack no index file names again rather than
+/// reuse them, as no index file it writes names that pack.
+#[test]
+fn test_backup_with_a_checked_index_reuses_no_unindexed_pack() -> Result<()> {
+    for only_ids in [false, true] {
+        let (be, repo) = repository_with_two_index_files()?;
+        for tpe in [FileType::Index, FileType::Snapshot] {
+            for (id, _) in be.list_with_size(tpe)? {
+                be.remove(tpe, &id, true)?;
+            }
+        }
+        // the content of one of the two backups
+        let source = tempdir()?;
+        let path = source.path().join("a");
+        std::fs::write(&path, "a")?;
+        let opts = BackupOptions::default();
+        let paths = PathList::from_iter(Some(path));
+
+        let (snapshot, repo) = if only_ids {
+            let repo = repo.to_indexed_ids_checked()?;
+            let snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+            (snapshot, repo.drop_index())
+        } else {
+            let repo = repo.to_indexed_checked()?;
+            let snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+            (snapshot, repo.drop_index())
+        };
+
+        let summary = snapshot.summary.expect("a backup has a summary");
+        assert_eq!(summary.data_blobs, 1, "only ids: {only_ids}");
+        repo.check(CheckOptions::default().read_data(true))?
+            .is_ok()?;
+    }
+    Ok(())
+}
+
 /// A pack cut shorter than its header, down to less than the header's length field, is removed
 /// from the index rather than read past its start.
 #[test]
