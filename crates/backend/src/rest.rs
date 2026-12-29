@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use backon::{BlockingRetryable, ExponentialBuilder};
@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use log::{trace, warn};
 use reqwest::{
-    Body, Client, Response, StatusCode, Url,
+    Body, Client, RequestBuilder, Response, StatusCode, Url,
     header::{CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION},
     redirect::Policy,
 };
@@ -19,7 +19,10 @@ use rustic_core::{
     BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
 };
 
-use crate::reqwest::{build_client, reqwest_client, reqwest_client_builder};
+use crate::{
+    reqwest::{build_client, reqwest_client, reqwest_client_builder},
+    server_time::ServerClock,
+};
 
 /// joining URL failed on: `{0}`
 #[derive(thiserror::Error, Clone, Copy, Debug, displaydoc::Display)]
@@ -141,6 +144,8 @@ pub struct RestBackend {
     write_client: Client,
     /// The ``BackoffBuilder`` we use
     backoff: ExponentialBuilder,
+    /// Where the time each answer gives is noted.
+    clock: Arc<ServerClock>,
 }
 
 fn runtime() -> &'static Runtime {
@@ -250,7 +255,25 @@ impl RestBackend {
             client,
             write_client,
             backoff,
+            clock: ServerClock::new(),
         })
+    }
+
+    /// The backend, noting the server's time on `clock`.
+    ///
+    /// The time decides no answer: a REST request carries none, so no server
+    /// refuses one for it.
+    #[must_use]
+    pub fn with_server_clock(mut self, clock: Arc<ServerClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sends `request` and notes the time its answer gives.
+    async fn send(&self, request: RequestBuilder) -> reqwest::Result<Response> {
+        let response = request.send().await?;
+        _ = self.clock.note(response.headers());
+        Ok(response)
     }
 
     /// Returns the url for a given type and id.
@@ -336,7 +359,7 @@ impl ReadBackend for RestBackend {
         self.retry_notify(|| {
             runtime().block_on(async {
                 if tpe == FileType::Config {
-                    let response = self.client.head(url.clone()).send().await?;
+                    let response = self.send(self.client.head(url.clone())).await?;
                     // Only a `404` says there is no config, as restic's `Stat` reads it.
                     // Any other answer that is no success, a server's error, a refused
                     // credential, a proxy's rate limit or a redirect that was not
@@ -349,12 +372,11 @@ impl ReadBackend for RestBackend {
                     return Ok(vec![(Id::default(), 0)]);
                 }
 
-                let response = self
+                let request = self
                     .client
                     .get(url.clone())
-                    .header("Accept", "application/vnd.x.restic.rest.v2")
-                    .send()
-                    .await?;
+                    .header("Accept", "application/vnd.x.restic.rest.v2");
+                let response = self.send(request).await?;
                 let list = successful(response)?
                     .json::<Option<Vec<ListEntry>>>() // use Option to  handle null json value
                     .await?
@@ -392,7 +414,7 @@ impl ReadBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                Ok(successful(self.client.get(url.clone()).send().await?)?
+                Ok(successful(self.send(self.client.get(url.clone())).await?)?
                     .bytes()
                     .await?)
             })
@@ -434,12 +456,11 @@ impl ReadBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                let response = self
+                let request = self
                     .client
                     .get(url.clone())
-                    .header("Range", header_value.clone())
-                    .send()
-                    .await?;
+                    .header("Range", header_value.clone());
+                let response = self.send(request).await?;
                 Ok(successful(response)?.bytes().await?)
             })
         })
@@ -488,7 +509,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = successful(self.write_client.post(url.clone()).send().await?)?;
+                _ = successful(self.send(self.write_client.post(url.clone())).await?)?;
                 Ok(())
             })
         })
@@ -532,13 +553,12 @@ impl WriteBackend for RestBackend {
             );
             let body = Body::wrap_stream(stream);
             runtime().block_on(async {
-                let response = self
+                let request = self
                     .write_client
                     .post(url.clone())
                     .header(CONTENT_LENGTH, length)
-                    .body(body)
-                    .send()
-                    .await?;
+                    .body(body);
+                let response = self.send(request).await?;
                 _ = successful(response)?;
                 Ok(())
             })
@@ -565,7 +585,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = successful(self.write_client.delete(url.clone()).send().await?)?;
+                _ = successful(self.send(self.write_client.delete(url.clone())).await?)?;
                 Ok(())
             })
         })
@@ -579,7 +599,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime};
 
     use super::*;
 
@@ -928,5 +948,57 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    // Every request notes the server's time, a refused one too, and a missing or malformed
+    // `Date` notes none and fails nothing.
+    #[test]
+    fn every_answer_notes_the_servers_time() {
+        let id = Id::default();
+        let requests: [fn(&RestBackend, &Id) -> bool; 7] = [
+            |backend, _| backend.list_with_size(FileType::Config).is_ok(),
+            |backend, _| backend.list_with_size(FileType::Snapshot).is_ok(),
+            |backend, id| backend.read_full(FileType::Snapshot, id).is_ok(),
+            |backend, id| {
+                backend
+                    .read_partial(FileType::Pack, id, false, 0, 1)
+                    .is_ok()
+            },
+            |backend, _| backend.create().is_ok(),
+            |backend, id| {
+                backend
+                    .write_bytes(FileType::Pack, id, false, vec![1u8].into())
+                    .is_ok()
+            },
+            |backend, id| backend.remove(FileType::Pack, id, false).is_ok(),
+        ];
+        let noted = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_556_691);
+        for (number, request) in requests.into_iter().enumerate() {
+            for (answer, time) in [
+                (
+                    "403 Forbidden\r\ndate: Tue, 29 Dec 2026 15:04:51 GMT",
+                    Some(noted),
+                ),
+                ("403 Forbidden\r\ndate: yesterday", None),
+                ("403 Forbidden", None),
+            ] {
+                let (addr, received) = serve_in_turn(vec![answer]);
+                let clock = ServerClock::new();
+                let backend = RestBackend::new(format!("http://{addr}/"), BTreeMap::new())
+                    .unwrap()
+                    .with_server_clock(clock.clone());
+                assert!(!request(&backend, &id), "request {number}: {answer}");
+                assert_eq!(
+                    clock.latest().map(|time| time.server),
+                    time,
+                    "request {number}: {answer}"
+                );
+                assert_eq!(received.try_iter().count(), 1, "a 403 is not retried");
+            }
+        }
+
+        let (addr, _received) = serve_in_turn(vec!["200 OK\r\ndate: yesterday"]);
+        let backend = RestBackend::new(format!("http://{addr}/"), BTreeMap::new()).unwrap();
+        assert!(backend.create().is_ok(), "a malformed date fails nothing");
     }
 }

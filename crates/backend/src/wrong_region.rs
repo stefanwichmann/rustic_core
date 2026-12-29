@@ -80,7 +80,7 @@ fn may_refuse(status: StatusCode) -> bool {
 
 /// The text of the element `name` in an S3 error's body, or `None` when it
 /// holds none.
-fn element<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn element<'a>(body: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = body.split_once(&format!("<{name}>"))?;
     let (text, _) = rest.split_once(&format!("</{name}>"))?;
     Some(text).filter(|text| !text.is_empty())

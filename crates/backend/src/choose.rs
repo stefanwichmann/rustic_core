@@ -7,6 +7,7 @@ use rustic_core::{ErrorKind, RepositoryBackends, RusticError, RusticResult, Writ
 
 use crate::{
     local::LocalBackend,
+    server_time::ServerClock,
     util::{BackendLocation, location_to_type_and_path},
 };
 
@@ -73,10 +74,23 @@ impl BackendOptions {
     ///
     /// The backends for the repository.
     pub fn to_backends(&self) -> RusticResult<RepositoryBackends> {
+        self.to_backends_with_server_clock(&ServerClock::new())
+    }
+
+    /// Convert the options to backends, of which a REST or S3 one notes its
+    /// server's time on `clock`. A hot repository's server is not noted.
+    ///
+    /// # Errors
+    ///
+    /// If the repository is not given, an error is returned.
+    pub fn to_backends_with_server_clock(
+        &self,
+        clock: &Arc<ServerClock>,
+    ) -> RusticResult<RepositoryBackends> {
         let mut options = self.options.clone();
         options.extend(self.options_cold.clone());
         let be = self
-            .get_backend(self.repository.as_ref(), options)?
+            .get_backend(self.repository.as_ref(), options, clock)?
             .ok_or_else(|| {
                 RusticError::new(
                     ErrorKind::Backend,
@@ -85,7 +99,7 @@ impl BackendOptions {
             })?;
         let mut options = self.options.clone();
         options.extend(self.options_hot.clone());
-        let be_hot = self.get_backend(self.repo_hot.as_ref(), options)?;
+        let be_hot = self.get_backend(self.repo_hot.as_ref(), options, &ServerClock::new())?;
 
         Ok(RepositoryBackends::new(be, be_hot))
     }
@@ -96,6 +110,7 @@ impl BackendOptions {
     ///
     /// * `repo_string` - The repository string to use.
     /// * `options` - Additional options for the backend.
+    /// * `clock` - Where the server's time is noted.
     ///
     /// # Errors
     ///
@@ -110,12 +125,13 @@ impl BackendOptions {
         &self,
         repo_string: Option<&String>,
         options: BTreeMap<String, String>,
+        clock: &Arc<ServerClock>,
     ) -> RusticResult<Option<Arc<dyn WriteBackend>>> {
         repo_string
             .map(|string| {
                 let (be_type, location) = location_to_type_and_path(string)?;
                 be_type
-                    .to_backend(location.clone(), options.into())
+                    .build(location.clone(), options, clock)
                     .map_err(|err| {
                         err
                         .prepend_guidance_line("Could not load the backend `{name}` at `{location}`. Please check the given backend and try again.")
@@ -176,23 +192,41 @@ pub enum SupportedBackend {
     OpenDAL,
 }
 
+impl SupportedBackend {
+    /// The backend of this type, a REST or S3 one noting its server's time on
+    /// `clock`.
+    #[cfg_attr(not(feature = "reqwest"), allow(unused_variables))]
+    fn build(
+        self,
+        location: BackendLocation,
+        options: BTreeMap<String, String>,
+        clock: &Arc<ServerClock>,
+    ) -> RusticResult<Arc<dyn WriteBackend>> {
+        Ok(match self {
+            Self::Local => Arc::new(LocalBackend::new(location, options)?),
+            #[cfg(feature = "rclone")]
+            Self::Rclone => Arc::new(RcloneBackend::new(location, options)?),
+            #[cfg(feature = "rest")]
+            Self::Rest => {
+                Arc::new(RestBackend::new(location, options)?.with_server_clock(clock.clone()))
+            }
+            #[cfg(feature = "opendal-backend")]
+            Self::OpenDAL => Arc::new(OpenDALBackend::with_server_clock(
+                location,
+                options,
+                clock.clone(),
+            )?),
+        })
+    }
+}
+
 impl BackendChoice for SupportedBackend {
     fn to_backend(
         &self,
         location: BackendLocation,
         options: Option<BTreeMap<String, String>>,
     ) -> RusticResult<Arc<dyn WriteBackend>> {
-        let options = options.unwrap_or_default();
-
-        Ok(match self {
-            Self::Local => Arc::new(LocalBackend::new(location, options)?),
-            #[cfg(feature = "rclone")]
-            Self::Rclone => Arc::new(RcloneBackend::new(location, options)?),
-            #[cfg(feature = "rest")]
-            Self::Rest => Arc::new(RestBackend::new(location, options)?),
-            #[cfg(feature = "opendal-backend")]
-            Self::OpenDAL => Arc::new(OpenDALBackend::new(location, options)?),
-        })
+        self.build(location, options.unwrap_or_default(), &ServerClock::new())
     }
 }
 

@@ -78,6 +78,13 @@ pub mod opendal;
 #[cfg(feature = "opendal-dropbox")]
 pub mod dropbox;
 
+/// The time a server gives with its answers.
+pub mod server_time;
+
+/// The typed refusal of an S3 request for the time it is signed with.
+#[cfg(feature = "opendal-backend")]
+pub mod clock_skewed;
+
 /// The typed refusal of an S3 request signed for the wrong region.
 #[cfg(feature = "opendal-backend")]
 pub mod wrong_region;
@@ -103,6 +110,7 @@ pub use crate::rest::RestBackend;
 pub use crate::{
     choose::{BackendOptions, SupportedBackend},
     local::LocalBackend,
+    server_time::{ServerClock, ServerTime},
 };
 
 // re-export for error handling

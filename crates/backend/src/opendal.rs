@@ -30,7 +30,9 @@ use rustic_core::{
 #[cfg(feature = "opendal-dropbox")]
 use crate::dropbox::{DropboxSession, SignedTransport};
 use crate::{
+    clock_skewed::ClockCheckedTransport,
     reqwest::{build_client, reqwest_client_builder},
+    server_time::ServerClock,
     wrong_region::{Addressed, RegionCheckedTransport},
 };
 
@@ -156,11 +158,34 @@ impl OpenDALBackend {
     ///
     /// A new `OpenDAL` backend.
     pub fn new(path: impl AsRef<str>, options: BTreeMap<String, String>) -> RusticResult<Self> {
+        Self::with_server_clock(path, options, ServerClock::new())
+    }
+
+    /// Create a new openDAL backend that notes an S3 service's time on
+    /// `clock`. Another service's time is not noted.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to the `OpenDAL` backend.
+    /// * `options` - Additional options for the `OpenDAL` backend.
+    /// * `clock` - Where the time each answer gives is noted.
+    ///
+    /// # Errors
+    ///
+    /// * If the path is not a valid `OpenDAL` path.
+    pub fn with_server_clock(
+        path: impl AsRef<str>,
+        options: BTreeMap<String, String>,
+        clock: Arc<ServerClock>,
+    ) -> RusticResult<Self> {
         let path = path.as_ref();
         let transport = reqwest_transport(&options)?;
         let http_transport = if scheme_of(path) == "s3" {
             HttpTransporter::new(RegionCheckedTransport {
-                inner: transport,
+                inner: ClockCheckedTransport {
+                    inner: transport,
+                    clock,
+                },
                 addressed: Addressed {
                     bucket: options.get("bucket").cloned().unwrap_or_default(),
                     virtual_host_style: options
