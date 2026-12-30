@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use backon::{BlockingRetryable, ExponentialBuilder};
 use bytes::Bytes;
 use futures_util::stream;
-use log::{trace, warn};
+use log::{debug, trace, warn};
 use reqwest::{
     Body, Client, RequestBuilder, Response, StatusCode, Url,
     header::{CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION},
@@ -131,6 +132,20 @@ fn is_permanent(status: StatusCode) -> bool {
     )
 }
 
+/// Whether a later attempt can outlast `err`: a request without a status, and every error
+/// status but a permanent one. Such a request may have been carried out all the same.
+fn is_temporary(err: &RequestError) -> bool {
+    match err {
+        RequestError::Http(err) => err.status().is_none_or(|status| !is_permanent(status)),
+        RequestError::Unsuccessful { .. } => false,
+    }
+}
+
+/// Whether the server answered `403 Forbidden`.
+fn is_forbidden(err: &RequestError) -> bool {
+    matches!(err, RequestError::Http(err) if err.status() == Some(StatusCode::FORBIDDEN))
+}
+
 /// A backend implementation that uses REST to access the backend.
 #[derive(Clone, Debug)]
 pub struct RestBackend {
@@ -146,6 +161,9 @@ pub struct RestBackend {
     backoff: ExponentialBuilder,
     /// Where the time each answer gives is noted.
     clock: Arc<ServerClock>,
+    /// The files whose last write failed temporarily, so the server may hold them. Kept
+    /// here and not in one call, as an application with `retry` off calls again itself.
+    unsettled: Arc<Mutex<HashSet<Id>>>,
 }
 
 fn runtime() -> &'static Runtime {
@@ -182,11 +200,7 @@ impl RestBackend {
         F: FnMut() -> Result<T, RequestError>,
     {
         op.retry(self.backoff)
-            .when(|err| match err {
-                // retry without a status, and every status but a permanent one
-                RequestError::Http(err) => err.status().is_none_or(|status| !is_permanent(status)),
-                RequestError::Unsuccessful { .. } => false,
-            })
+            .when(is_temporary)
             .notify(|err, duration| warn!("Error {err} at {duration:?}, retrying"))
             .call()
     }
@@ -256,6 +270,7 @@ impl RestBackend {
             write_client,
             backoff,
             clock: ServerClock::new(),
+            unsettled: Arc::default(),
         })
     }
 
@@ -274,6 +289,67 @@ impl RestBackend {
         let response = request.send().await?;
         _ = self.clock.note(response.headers());
         Ok(response)
+    }
+
+    /// Writes `content` to `url`, once.
+    ///
+    /// `repeated` says that an earlier write of the file failed temporarily. rest-server
+    /// answers `403 Forbidden` to a file it already has, so to a repeated write that answer
+    /// can mean that the earlier one was carried out and only its answer was lost. The file
+    /// is then read back, and the write has succeeded if it holds `content`.
+    ///
+    /// # Errors
+    ///
+    /// * The write's own error, also where the file is missing, differs or may not be read.
+    /// * The read's, if a later attempt can outlast it: the write is then still undecided.
+    async fn write_once(
+        &self,
+        url: &Url,
+        content: &BytesList,
+        repeated: bool,
+    ) -> Result<(), RequestError> {
+        let stream = stream::iter(
+            content
+                .clone()
+                .into_vec()
+                .into_iter()
+                .map(|b| -> RusticResult<_> { Ok(b) }),
+        );
+        let request = self
+            .write_client
+            .post(url.clone())
+            // the body is streamed, so give its length explicitly; a server can then refuse
+            // a write it has no room for before reading the body
+            .header(CONTENT_LENGTH, content.size())
+            .body(Body::wrap_stream(stream));
+        let Err(refusal) = successful(self.send(request).await?) else {
+            return Ok(());
+        };
+        if !(repeated && is_forbidden(&refusal)) {
+            return Err(refusal);
+        }
+        match self.holds(url, content).await {
+            Ok(true) => {
+                debug!("The server refused to write a file again that it holds as sent");
+                Ok(())
+            }
+            Err(err) if is_temporary(&err) => Err(err),
+            Ok(false) | Err(_) => Err(refusal),
+        }
+    }
+
+    /// Whether the file at `url` holds exactly `content`. It is compared as it arrives, so
+    /// a large pack is not held in memory a second time.
+    async fn holds(&self, url: &Url, content: &BytesList) -> Result<bool, RequestError> {
+        let mut response = successful(self.send(self.client.get(url.clone())).await?)?;
+        let mut sent = content.clone().reader();
+        while let Some(chunk) = response.chunk().await? {
+            let mut expected = vec![0; chunk.len()];
+            if sent.read_exact(&mut expected).is_err() || chunk != expected {
+                return Ok(false);
+            }
+        }
+        Ok(matches!(sent.read(&mut [0]), Ok(0)))
     }
 
     /// Returns the url for a given type and id.
@@ -518,6 +594,9 @@ impl WriteBackend for RestBackend {
 
     /// Writes bytes to the given file.
     ///
+    /// A `403 Forbidden` to a write whose earlier attempt failed temporarily, in this call or
+    /// the one before, succeeds if the server holds the file as sent.
+    ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the file.
@@ -539,29 +618,21 @@ impl WriteBackend for RestBackend {
         let url = self
             .url(tpe, id)
             .map_err(|err| construct_join_url_error(err, tpe, id, &self.url))?;
-        // the body is streamed, so give its length explicitly; a server can then refuse
-        // a write it has no room for before reading the body
-        let length = content.size();
 
         self.retry_notify(|| {
-            let stream = stream::iter(
-                content
-                    .clone()
-                    .into_vec()
-                    .into_iter()
-                    .map(|b| -> RusticResult<_> { Ok(b) }),
-            );
-            let body = Body::wrap_stream(stream);
-            runtime().block_on(async {
-                let request = self
-                    .write_client
-                    .post(url.clone())
-                    .header(CONTENT_LENGTH, length)
-                    .body(body);
-                let response = self.send(request).await?;
-                _ = successful(response)?;
-                Ok(())
-            })
+            let unsettled = || {
+                self.unsettled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
+            let repeated = unsettled().contains(id);
+            let result = runtime().block_on(self.write_once(&url, &content, repeated));
+            _ = if result.as_ref().is_err_and(is_temporary) {
+                unsettled().insert(*id)
+            } else {
+                unsettled().remove(id)
+            };
+            result
         })
         .map_err(construct_backoff_error)
     }
@@ -828,6 +899,19 @@ mod tests {
     /// Serves the `answers` in turn, one per connection, the last one again once they
     /// run out, and sends each request's line, as `METHOD /path`, to the returned channel.
     fn serve_in_turn(answers: Vec<&'static str>) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
+        serve_answers(
+            answers
+                .into_iter()
+                .map(|answer| Some((answer, Vec::new())))
+                .collect(),
+        )
+    }
+
+    /// As [`serve_in_turn`], each answer with its body, or `None` to close the connection
+    /// once the request is read, as an answer lost on its way.
+    fn serve_answers(
+        answers: Vec<Option<(&'static str, Vec<u8>)>>,
+    ) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (requests, received) = mpsc::channel();
@@ -853,10 +937,16 @@ mod tests {
                 let mut parts = request_line.split_whitespace();
                 let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                 requests.send(format!("{method} {path}")).unwrap();
-                let answer = answers[served.min(answers.len() - 1)];
-                let response =
-                    format!("HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                stream.write_all(response.as_bytes()).unwrap();
+                let Some((answer, body)) = &answers[served.min(answers.len() - 1)] else {
+                    continue;
+                };
+                let head = format!(
+                    "HTTP/1.1 {answer}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                // a client that has seen enough hangs up
+                _ = stream.write_all(body);
             }
         });
         (addr, received)
@@ -1000,5 +1090,127 @@ mod tests {
         let (addr, _received) = serve_in_turn(vec!["200 OK\r\ndate: yesterday"]);
         let backend = RestBackend::new(format!("http://{addr}/"), BTreeMap::new()).unwrap();
         assert!(backend.create().is_ok(), "a malformed date fails nothing");
+    }
+
+    /// What `write_again` sends, in two parts.
+    fn sent() -> BytesList {
+        let mut content = BytesList::from(vec![1u8; 100_000]);
+        content.add(Bytes::from(vec![2u8; 24]));
+        content
+    }
+
+    /// The bytes of `sent`, changed by `change`.
+    fn stored(change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut bytes = sent().slice().concat();
+        change(&mut bytes);
+        bytes
+    }
+
+    /// Writes one file `times` times with `retry` off, as an application that retries itself
+    /// does, to a server giving `answers`: the last result, and each request's method.
+    fn write_again(
+        times: usize,
+        answers: Vec<Option<(&'static str, Vec<u8>)>>,
+    ) -> (RusticResult<()>, Vec<String>) {
+        let (addr, received) = serve_answers(answers);
+        let options = BTreeMap::from([("retry".to_string(), "off".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        for _ in 1..times {
+            let result = backend.write_bytes(FileType::Pack, &Id::default(), false, sent());
+            assert!(result.is_err(), "only the last write may succeed");
+        }
+        let result = backend.write_bytes(FileType::Pack, &Id::default(), false, sent());
+        (result, methods(&received))
+    }
+
+    fn methods(received: &mpsc::Receiver<String>) -> Vec<String> {
+        received
+            .try_iter()
+            .map(|request| request.split(' ').next().unwrap().to_string())
+            .collect()
+    }
+
+    /// The status of the answer `result` failed with, `None` where none came.
+    fn failed_status(result: RusticResult<()>) -> Option<u16> {
+        let err = result.expect_err("the write fails");
+        let source = std::error::Error::source(&*err).expect("the error has a source");
+        let err: &reqwest::Error = source.downcast_ref().expect("the source is reqwest's");
+        err.status().map(|status| status.as_u16())
+    }
+
+    const REFUSED: Option<(&str, Vec<u8>)> = Some(("403 Forbidden", Vec::new()));
+
+    // rest-server answers `403` for a file it has, so a write whose answer was lost is
+    // refused when it is sent again, though it was carried out.
+    #[test]
+    fn write_refused_after_a_lost_answer_succeeds_if_the_file_is_as_sent() {
+        for first in [None, Some(("502 Bad Gateway", Vec::new()))] {
+            let answers = vec![first, REFUSED, Some(("200 OK", stored(|_| ())))];
+            let (result, methods) = write_again(2, answers);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(methods, ["POST", "POST", "GET"]);
+        }
+    }
+
+    #[test]
+    fn write_refused_after_a_lost_answer_succeeds_within_one_call() {
+        let (addr, received) = serve_answers(vec![None, REFUSED, Some(("200 OK", stored(|_| ())))]);
+        let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        let result = backend.write_bytes(FileType::Pack, &Id::default(), false, sent());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(methods(&received), ["POST", "POST", "GET"]);
+    }
+
+    #[test]
+    fn write_refused_after_a_lost_answer_stays_refused_if_the_file_is_not_as_sent() {
+        for (what, answer) in [
+            ("missing", ("404 Not Found", Vec::new())),
+            ("not readable", ("403 Forbidden", Vec::new())),
+            ("empty", ("200 OK", Vec::new())),
+            (
+                "cut short",
+                ("200 OK", stored(|bytes| bytes.truncate(100_000))),
+            ),
+            ("longer", ("200 OK", stored(|bytes| bytes.push(2)))),
+            ("another", ("200 OK", stored(|bytes| bytes[100_023] = 3))),
+        ] {
+            let (result, methods) = write_again(2, vec![None, REFUSED, Some(answer)]);
+            assert_eq!(failed_status(result), Some(403), "{what}");
+            assert_eq!(methods, ["POST", "POST", "GET"], "{what}");
+        }
+    }
+
+    // A read back that fails temporarily decides nothing, so the write is still to be tried
+    // again, and then succeeds.
+    #[test]
+    fn write_whose_read_back_fails_temporarily_stays_undecided() {
+        for (read, status) in [
+            (Some(("503 Service Unavailable", Vec::new())), Some(503)),
+            (None, None),
+        ] {
+            let mut answers = vec![None, REFUSED, read];
+            let (result, _) = write_again(2, answers.clone());
+            assert_eq!(failed_status(result), status);
+
+            answers.extend([REFUSED, Some(("200 OK", stored(|_| ())))]);
+            let (result, methods) = write_again(3, answers);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(methods, ["POST", "POST", "GET", "POST", "GET"]);
+        }
+    }
+
+    // Without an earlier attempt that may have been carried out, a `403` is a refusal,
+    // whatever the server holds.
+    #[test]
+    fn write_refused_at_first_is_not_read_back() {
+        let held = || Some(("200 OK", stored(|_| ())));
+        let (result, methods) = write_again(1, vec![REFUSED, held()]);
+        assert_eq!(failed_status(result), Some(403));
+        assert_eq!(methods, ["POST"]);
+
+        let (result, methods) = write_again(2, vec![REFUSED, REFUSED, held()]);
+        assert_eq!(failed_status(result), Some(403));
+        assert_eq!(methods, ["POST", "POST"]);
     }
 }
