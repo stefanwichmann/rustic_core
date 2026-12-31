@@ -174,8 +174,12 @@ impl Parent {
                 let p_meta = &p_node.meta;
                 let meta = &node.meta;
 
-                let match_ctime =
-                    ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
+                // An unknown time does not prove a file unchanged. A directory is compared by its
+                // tree's id as well, and those above a source have no time at all.
+                let match_modified =
+                    p_meta.mtime == meta.mtime && (meta.mtime.is_some() || node.is_dir());
+                // Neither has one where the options say to store none.
+                let match_ctime = ignore_ctime || p_meta.ctime == meta.ctime;
                 let match_inode = ignore_inode
                     || p_meta.inode == 0
                     || meta.inode == 0
@@ -183,7 +187,7 @@ impl Parent {
 
                 p_node.node_type == node.node_type
                     && p_meta.size == meta.size
-                    && p_meta.mtime == meta.mtime
+                    && match_modified
                     && match_ctime
                     && match_inode
             })
@@ -317,6 +321,7 @@ impl Parent {
 
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
     use rstest::rstest;
 
     use super::*;
@@ -325,9 +330,57 @@ mod tests {
     fn file_with_inode(inode: u64) -> Node {
         let meta = Metadata {
             inode,
+            mtime: Some(Timestamp::UNIX_EPOCH),
             ..Metadata::default()
         };
         Node::new_node(OsStr::new("file"), NodeType::File, meta)
+    }
+
+    /// An unknown time, in the parent or now, does not match, unless neither side stores a change
+    /// time. Only a directory, whose tree's id is compared too, may have no modification time.
+    #[rstest]
+    #[case::same(NodeType::File, [Some(1), Some(2)], [Some(1), Some(2)], false, true)]
+    #[case::no_mtime(NodeType::File, [None, Some(2)], [None, Some(2)], false, false)]
+    #[case::no_mtime_in_parent(NodeType::File, [None, Some(2)], [Some(1), Some(2)], false, false)]
+    #[case::no_mtime_now(NodeType::File, [Some(1), Some(2)], [None, Some(2)], false, false)]
+    #[case::no_mtime_ignoring_ctime(NodeType::File, [None, None], [None, None], true, false)]
+    #[case::no_ctime_in_parent(NodeType::File, [Some(1), None], [Some(1), Some(2)], false, false)]
+    #[case::no_ctime_now(NodeType::File, [Some(1), Some(2)], [Some(1), None], false, false)]
+    #[case::no_ctime_ignored(NodeType::File, [Some(1), None], [Some(1), Some(2)], true, true)]
+    #[case::no_ctime_stored(NodeType::File, [Some(1), None], [Some(1), None], false, true)]
+    #[case::dir_without_times(NodeType::Dir, [None, None], [None, None], false, true)]
+    #[case::dir_no_mtime_in_parent(NodeType::Dir, [None, None], [Some(1), None], false, false)]
+    fn an_unknown_time_does_not_match(
+        #[case] node_type: NodeType,
+        #[case] parent_times: [Option<i64>; 2],
+        #[case] times: [Option<i64>; 2],
+        #[case] ignore_ctime: bool,
+        #[case] expected_match: bool,
+    ) {
+        let node = |times: [Option<i64>; 2]| {
+            let [mtime, ctime] =
+                times.map(|time| time.map(|time| Timestamp::from_second(time).unwrap()));
+            let meta = Metadata {
+                mtime,
+                ctime,
+                ..Metadata::default()
+            };
+            Node::new_node(OsStr::new("entry"), node_type.clone(), meta)
+        };
+        let parent_tree = Tree {
+            nodes: vec![node(parent_times)],
+        };
+        let mut parent = Parent {
+            tree_ids: Vec::new(),
+            trees: vec![(parent_tree, 0)],
+            stack: Vec::new(),
+            ignore_ctime,
+            ignore_inode: false,
+        };
+
+        let result = parent.is_parent(&node(times), OsStr::new("entry"));
+
+        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
     }
 
     #[rstest]

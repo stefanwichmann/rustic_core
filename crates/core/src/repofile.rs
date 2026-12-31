@@ -1,4 +1,8 @@
-use std::{borrow::Cow, ops::Deref};
+use std::{
+    borrow::Cow,
+    ops::Deref,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use jiff::{
     Timestamp, ZonedDateTime,
@@ -6,6 +10,7 @@ use jiff::{
     fmt::temporal::{DateTimePrinter, Pieces},
     tz::{Offset, TimeZone},
 };
+use log::warn;
 use serde::{Deserialize, Deserializer, Serialize, de, de::DeserializeOwned};
 use serde_with::{DeserializeAs, SerializeAs};
 
@@ -198,6 +203,68 @@ impl<'de> DeserializeAs<'de, Timestamp> for RusticTime {
     }
 }
 
+/// A stored time its file can do without: one that cannot be read is unknown, `None`, with a
+/// warning, so that it does not cost the file around it.
+///
+/// Whoever reads such a time has to take `None` for the case that keeps data. The field needs
+/// `#[serde(default)]`, as a missing time is unknown too.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SideTime;
+
+impl<T> SerializeAs<Option<T>> for SideTime
+where
+    RusticTime: SerializeAs<T>,
+{
+    fn serialize_as<S>(source: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Option::<RusticTime>::serialize_as(source, serializer)
+    }
+}
+
+impl<'de, T> DeserializeAs<'de, Option<T>> for SideTime
+where
+    RusticTime: for<'a> DeserializeAs<'a, T>,
+{
+    fn deserialize_as<D>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(
+            Option::<RusticTime>::deserialize_as(&value).unwrap_or_else(|err| {
+                warn_of_unread_time(&value.to_string(), &err.to_string());
+                None
+            }),
+        )
+    }
+}
+
+/// Warns that a time is taken for unknown, at the first one, the second, the fourth and so on: a
+/// repository can hold as many as three for each file.
+fn warn_of_unread_time(value: &str, err: &str) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        warn!(
+            "taking a time that cannot be read for unknown, {}: {} ({count} so far)",
+            shortened(value),
+            shortened(err)
+        );
+    }
+}
+
+/// The start of a text that a file holds and that can be of any length.
+fn shortened(text: &str) -> Cow<'_, str> {
+    const MAX: usize = 100;
+    text.char_indices()
+        .nth(MAX)
+        .map_or(Cow::Borrowed(text), |(end, _)| {
+            Cow::Owned(format!("{}...", &text[..end]))
+        })
+}
+
 // Part of public API
 use crate::Id;
 
@@ -345,5 +412,131 @@ mod tests {
         // how earlier versions read it
         let earlier: ZonedDateTime = read_and_written.parse().unwrap();
         assert_eq!(earlier.timestamp(), NOON.parse::<Timestamp>().unwrap());
+    }
+
+    /// Values another program may store that are no time to the engine. The first is one restic
+    /// writes and reads.
+    fn unreadable_times() -> [serde_json::Value; 5] {
+        [
+            "9999-12-31T12:00:00Z".into(),
+            "soon".into(),
+            "".into(),
+            42.into(),
+            serde_json::json!({ "seconds": 1 }),
+        ]
+    }
+
+    /// Reads `file` with each unreadable time at `field`, with null there and without the field.
+    fn read_with_unknown<T: DeserializeOwned>(
+        file: &serde_json::Value,
+        object: &str,
+        field: &str,
+    ) -> Vec<T> {
+        let read = |value: Option<serde_json::Value>| {
+            let mut file = file.clone();
+            let fields = file.pointer_mut(object).unwrap().as_object_mut().unwrap();
+            match value {
+                Some(value) => _ = fields.insert(field.to_string(), value),
+                None => _ = fields.remove(field),
+            }
+            serde_json::from_value(file.clone()).unwrap_or_else(|err| panic!("{file}: {err}"))
+        };
+        unreadable_times()
+            .into_iter()
+            .map(Some)
+            .chain([Some(serde_json::Value::Null), None])
+            .map(read)
+            .collect()
+    }
+
+    #[test]
+    fn a_long_text_is_shortened_for_a_warning() {
+        assert_eq!(shortened("2026-07-02"), "2026-07-02");
+        let long = "\u{fc}".repeat(101);
+        assert_eq!(shortened(&long), format!("{}...", "\u{fc}".repeat(100)));
+    }
+
+    #[test]
+    fn an_unreadable_node_time_is_unknown() {
+        let time = "2030-07-02T12:00:00+02:00";
+        let tree = serde_json::json!({ "nodes": [
+            { "name": "a", "type": "file", "mtime": time, "atime": time, "ctime": time, "size": 3 },
+            { "name": "b", "type": "dir", "mtime": time },
+        ] });
+        let times = |meta: &Metadata| [meta.mtime, meta.atime, meta.ctime];
+        for (unknown, field) in ["mtime", "atime", "ctime"].into_iter().enumerate() {
+            for tree in read_with_unknown::<Tree>(&tree, "/nodes/0", field) {
+                let mut expected = [Some(NOON.parse().unwrap()); 3];
+                expected[unknown] = None;
+                assert_eq!(times(&tree.nodes[0].meta), expected, "{field}");
+                assert_eq!(tree.nodes[0].meta.size, 3);
+                assert_eq!(tree.nodes[1].meta.mtime, Some(NOON.parse().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_summary_time_is_unknown() {
+        let time = "2030-07-02T12:00:00+02:00";
+        let snapshot = serde_json::json!({
+            "time": time, "tree": Id::default(), "paths": ["/a"],
+            "summary": { "files_new": 7, "backup_start": time, "backup_end": time },
+        });
+        for snap in read_with_unknown::<SnapshotFile>(&snapshot, "/summary", "backup_start") {
+            let summary = snap.summary.unwrap();
+            assert_eq!(summary.backup_start, None);
+            assert!(summary.backup_end.is_some());
+            assert_eq!(summary.files_new, 7);
+        }
+        for snap in read_with_unknown::<SnapshotFile>(&snapshot, "/summary", "backup_end") {
+            let summary = snap.summary.unwrap();
+            assert!(summary.backup_start.is_some());
+            assert_eq!(summary.backup_end, None);
+            let written = serde_json::to_value(&summary).unwrap();
+            assert!(written.get("backup_end").is_none(), "{written}");
+        }
+    }
+
+    /// The snapshot's own time and its deletion date decide what may be removed.
+    #[test]
+    fn an_unreadable_decisive_time_costs_the_snapshot() {
+        let snapshot = serde_json::json!({
+            "time": NOON, "tree": Id::default(), "paths": ["/a"], "delete": { "After": NOON },
+        });
+        assert!(serde_json::from_value::<SnapshotFile>(snapshot.clone()).is_ok());
+        for value in ["9999-12-31T12:00:00Z", "soon", ""] {
+            for (object, field) in [("", "time"), ("/delete", "After")] {
+                let mut snapshot = snapshot.clone();
+                snapshot.pointer_mut(object).unwrap()[field] = value.into();
+                assert!(
+                    serde_json::from_value::<SnapshotFile>(snapshot.clone()).is_err(),
+                    "{snapshot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_key_time_is_unknown() {
+        let key = serde_json::json!({
+            "created": NOON, "kdf": "scrypt", "N": 1, "r": 1, "p": 1, "data": "", "salt": "",
+        });
+        for key in read_with_unknown::<KeyFile>(&key, "", "created") {
+            assert_eq!(key.created, None);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_pack_time_is_unknown() {
+        let pack = serde_json::json!({ "id": Id::default(), "blobs": [], "time": NOON });
+        let index = serde_json::json!({ "packs": [pack], "packs_to_delete": [pack] });
+        for index in read_with_unknown::<IndexFile>(&index, "/packs/0", "time") {
+            assert_eq!(index.packs[0].time, None);
+            assert!(index.packs_to_delete[0].time.is_some());
+        }
+        for index in read_with_unknown::<IndexFile>(&index, "/packs_to_delete/0", "time") {
+            assert!(index.packs[0].time.is_some());
+            assert_eq!(index.packs_to_delete[0].time, None);
+        }
     }
 }

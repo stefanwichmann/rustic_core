@@ -986,7 +986,7 @@ impl RestorePlan {
                     .modified()
                     .ok()
                     .and_then(|t| Timestamp::try_from(t).ok());
-                if meta.len() == file.meta.size && mtime == file.meta.mtime {
+                if meta.len() == file.meta.size && mtime.is_some() && mtime == file.meta.mtime {
                     // File exists with fitting mtime => we suspect this file is ok!
                     debug!("file {} exists with suitable size and mtime, accepting it!",name.display());
                     self.matched_size += file.meta.size;

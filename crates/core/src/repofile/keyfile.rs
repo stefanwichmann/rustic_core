@@ -9,7 +9,7 @@ use crate::{
     crypto::{CryptoKey, aespoly1305::Key},
     error::{ErrorKind, RusticError, RusticResult},
     impl_repoid,
-    repofile::{RepoFile, RusticTime},
+    repofile::{RepoFile, SideTime},
 };
 
 /// [`KeyFileErrorKind`] describes the errors that can be returned for `KeyFile`s
@@ -61,8 +61,9 @@ pub struct KeyFile {
     /// User which created the key
     pub username: Option<String>,
 
-    #[serde_as(as = "Option<RusticTime>")]
-    /// Creation time of the key
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
+    /// Creation time of the key, `None` if it is not known
     pub created: Option<ZonedDateTime>,
 
     /// The used key derivation function (currently only `scrypt`)

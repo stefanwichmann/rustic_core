@@ -37,15 +37,25 @@ impl FormatKey for FormattedSnapshot<'_> {
             "label" => write!(f, "{}", self.snap.label),
             "tags" => write!(f, "{}", self.snap.tags),
             "backup_start" => {
-                if let Some(summary) = &self.snap.summary {
-                    write!(f, "{}", summary.backup_start.strftime(self.time_format))
+                if let Some(time) = self
+                    .snap
+                    .summary
+                    .as_ref()
+                    .and_then(|summary| summary.backup_start.as_ref())
+                {
+                    write!(f, "{}", time.strftime(self.time_format))
                 } else {
                     write!(f, "no_backup_start")
                 }
             }
             "backup_end" => {
-                if let Some(summary) = &self.snap.summary {
-                    write!(f, "{}", summary.backup_end.strftime(self.time_format))
+                if let Some(time) = self
+                    .snap
+                    .summary
+                    .as_ref()
+                    .and_then(|summary| summary.backup_end.as_ref())
+                {
+                    write!(f, "{}", time.strftime(self.time_format))
                 } else {
                     write!(f, "no_backup_end")
                 }

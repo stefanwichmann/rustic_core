@@ -20,7 +20,7 @@ use serde_with::{
 };
 
 use crate::blob::{DataId, tree::TreeId};
-use crate::repofile::RusticTime;
+use crate::repofile::SideTime;
 
 #[cfg(not(windows))]
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
@@ -243,13 +243,16 @@ pub struct Metadata {
     /// Unix file mode
     pub mode: Option<u32>,
     /// Unix mtime (last modification time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
     pub mtime: Option<Timestamp>,
     /// Unix atime (last access time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
     pub atime: Option<Timestamp>,
     /// Unix ctime (last status change time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
     pub ctime: Option<Timestamp>,
     /// Unix uid (user id)
     pub uid: Option<u32>,

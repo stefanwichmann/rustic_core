@@ -33,7 +33,7 @@ use crate::{
     id::{FindUniqueMultiple, FindUniqueResults, constants::HEX_LEN},
     impl_repofile,
     progress::Progress,
-    repofile::{RepoFile, RusticTime},
+    repofile::{RepoFile, RusticTime, SideTime},
 };
 
 /// [`SnapshotFileErrorKind`] describes the errors that can be returned for `SnapshotFile`s
@@ -169,7 +169,7 @@ impl SnapshotOptions {
 /// This is an extended version of the summaryOutput structure of restic in
 /// restic/internal/ui/backup$/json.go
 #[serde_as]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct SnapshotSummary {
@@ -230,17 +230,19 @@ pub struct SnapshotSummary {
     /// The command used to make this backup
     pub command: String,
 
-    /// Start time of the backup.
+    /// Start time of the backup, `None` if it is not known.
     ///
     /// # Note
     ///
     /// This may differ from the snapshot `time`.
-    #[serde_as(as = "RusticTime")]
-    pub backup_start: ZonedDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "SideTime")]
+    pub backup_start: Option<ZonedDateTime>,
 
-    /// The time that the backup has been finished.
-    #[serde_as(as = "RusticTime")]
-    pub backup_end: ZonedDateTime,
+    /// The time that the backup has been finished, `None` if it is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "SideTime")]
+    pub backup_end: Option<ZonedDateTime>,
 
     /// Total duration of the backup in seconds, i.e. the time between `backup_start` and `backup_end`
     pub backup_duration: f64,
@@ -261,37 +263,6 @@ const fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-impl Default for SnapshotSummary {
-    fn default() -> Self {
-        Self {
-            files_new: Default::default(),
-            files_changed: Default::default(),
-            files_unmodified: Default::default(),
-            total_files_processed: Default::default(),
-            total_bytes_processed: Default::default(),
-            dirs_new: Default::default(),
-            dirs_changed: Default::default(),
-            dirs_unmodified: Default::default(),
-            total_dirs_processed: Default::default(),
-            total_dirsize_processed: Default::default(),
-            data_blobs: Default::default(),
-            tree_blobs: Default::default(),
-            data_added: Default::default(),
-            data_added_packed: Default::default(),
-            data_added_files: Default::default(),
-            data_added_files_packed: Default::default(),
-            data_added_trees: Default::default(),
-            data_added_trees_packed: Default::default(),
-            command: String::default(),
-            backup_start: ZonedDateTime::now(),
-            backup_end: ZonedDateTime::now(),
-            backup_duration: Default::default(),
-            total_duration: Default::default(),
-            error_count: Default::default(),
-        }
-    }
-}
-
 impl SnapshotSummary {
     /// Create a new [`SnapshotSummary`].
     ///
@@ -305,7 +276,7 @@ impl SnapshotSummary {
     pub(crate) fn finalize(&mut self, snap_time: &ZonedDateTime) {
         let end_time = ZonedDateTime::now();
         self.backup_duration = end_time
-            .since(&self.backup_start)
+            .since(self.backup_start.as_ref().unwrap_or(&end_time))
             .and_then(|span| span.total(Unit::Second))
             .inspect_err(|err| warn!("ignoring Datetime error: {err}"))
             .unwrap_or_default();
@@ -314,7 +285,7 @@ impl SnapshotSummary {
             .and_then(|span| span.total(Unit::Second))
             .inspect_err(|err| warn!("ignoring Datetime error: {err}"))
             .unwrap_or_default();
-        self.backup_end = end_time;
+        self.backup_end = Some(end_time);
     }
 }
 

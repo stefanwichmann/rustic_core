@@ -818,8 +818,12 @@ impl PrunePlan {
     ) {
         // Various checks to determine if packs need to be kept
 
-        // too_young is set if the mark is not old enough. If the pack time is unset, it is set to false
-        let too_young = pack.time > Some(self.time.saturating_sub(self.opts.keep_pack).into());
+        // too_young is set if the pack is not old enough. A pack whose time is not known, as each
+        // pack restic wrote, is too young if packs are to be kept for a time at all.
+        let too_young = pack.time.map_or_else(
+            || !self.opts.keep_pack.is_zero(),
+            |time| time > self.time.saturating_sub(self.opts.keep_pack).into(),
+        );
         if too_young {
             _ = status.insert(PackStatus::TooYoung);
         }
@@ -1050,6 +1054,13 @@ impl PrunePlan {
             if pack
                 .todo_with_instant_delete(self.opts.instant_delete)
                 .index_modify()
+                // a pack kept because its time is not known gets one now, or it is kept forever
+                || (pack.time.is_none()
+                    && match pack.to_do {
+                        PackToDo::Keep => !self.opts.keep_pack.is_zero(),
+                        PackToDo::KeepMarkedDelete | PackToDo::KeepMarkedRecover => true,
+                        _ => false,
+                    })
             {
                 self.index_files[pack.index_num].modified = true;
             }
@@ -1671,6 +1682,43 @@ mod tests {
             without.stats.size_sum().unused_after_prune()
         );
         assert_eq!(with.stats.size_sum().marked_delete, 2_000_000);
+    }
+
+    /// A pack whose time is not known, unused and not marked, is kept as too young if packs are to
+    /// be kept for a time, and its index file is written again to give it a time. One marked
+    /// stays marked, and gets a time as well, so that its wait starts.
+    #[test]
+    fn a_pack_of_unknown_time_is_too_young() {
+        let plan = |keep_pack: Span, mark: IndexMarkType| {
+            let mut pack = data_pack(&[1_000]);
+            pack.mark = mark;
+            let existing_packs = BTreeMap::from([(pack.id, pack.pack_size())]);
+            let mut index = IndexFile::default();
+            index.add(pack);
+            let mut plan = PrunePlan::new(
+                UsedBlobs::default(),
+                existing_packs,
+                vec![(IndexId::from(Id::random()), index)],
+                PruneOptions::default().keep_pack(keep_pack),
+                BlobTypeMap::from_fn(|_| PackSizer::fixed(4 * 1024 * 1024)),
+            );
+            plan.decide_packs();
+            plan.decide_repack();
+            plan.check_existing_packs().unwrap();
+            let to_do = plan.index_packs[0].to_do;
+            plan.filter_index_files();
+            (to_do, plan.index_files.len())
+        };
+        let none = Span::new();
+        let day = Span::new().days(1);
+        assert_eq!(plan(day, IndexMarkType::None), (PackToDo::Keep, 1));
+        assert_eq!(plan(none, IndexMarkType::None), (PackToDo::MarkDelete, 1));
+        for keep_pack in [none, day] {
+            assert_eq!(
+                plan(keep_pack, IndexMarkType::Delete),
+                (PackToDo::KeepMarkedDelete, 1)
+            );
+        }
     }
 
     #[test]

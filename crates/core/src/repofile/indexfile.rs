@@ -1,4 +1,4 @@
-use crate::{blob::BlobLocation, repofile::RusticTime};
+use crate::{blob::BlobLocation, repofile::SideTime};
 use std::{cmp::Ordering, num::NonZeroU32};
 
 use displaydoc::Display;
@@ -115,8 +115,10 @@ pub struct IndexPack {
     pub id: PackId,
     /// Index information about contained blobs
     pub blobs: Vec<IndexBlob>,
-    #[serde_as(as = "Option<RusticTime>")]
-    /// The pack creation time or time when the pack was marked for deletion
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
+    /// The pack creation time or time when the pack was marked for deletion, `None` if it is not
+    /// known, as in an index restic wrote
     pub time: Option<Timestamp>,
     /// The pack size
     pub size: Option<u32>,

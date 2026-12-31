@@ -59,7 +59,7 @@ pub(crate) fn merge_snapshots<S: IndexedTree>(
         .map_or_else(|| now.clone(), |sn| sn.time.clone());
 
     let mut summary = snap.summary.take().unwrap_or_default();
-    summary.backup_start = now.clone();
+    summary.backup_start = Some(now.clone());
 
     let trees: Vec<TreeId> = snapshots.iter().map(|sn| sn.tree).collect();
     snap.tree = merge_trees(repo, &trees, cmp, &mut summary)?;
