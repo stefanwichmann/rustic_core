@@ -26,6 +26,9 @@ use tokio::sync::Mutex;
 
 const TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
 
+/// Where a listing's later pages are asked for.
+const LIST_CONTINUE_PATH: &str = "/2/files/list_folder/continue";
+
 /// How long before its expiry an access token is replaced.
 const EXPIRY_MARGIN: Duration = Duration::from_mins(2);
 
@@ -50,6 +53,10 @@ pub enum DropboxRefusal {
     /// The account has no space left.
     #[error("the Dropbox account is out of space")]
     StorageFull,
+    /// A folder went away while it was listed, so the pages read are not
+    /// all of it.
+    #[error("the folder went away while Dropbox listed it, so the listing is incomplete")]
+    ListingIncomplete,
 }
 
 impl DropboxRefusal {
@@ -57,7 +64,9 @@ impl DropboxRefusal {
         let (kind, temporary) = match self {
             Self::AccessRefused => (opendal::ErrorKind::PermissionDenied, false),
             Self::RateLimited { .. } => (opendal::ErrorKind::RateLimited, true),
-            Self::StorageFull => (opendal::ErrorKind::Unexpected, false),
+            // Not `NotFound`, which `OpenDAL` ends a listing on without an
+            // error.
+            Self::StorageFull | Self::ListingIncomplete => (opendal::ErrorKind::Unexpected, false),
         };
         let error = opendal::Error::new(kind, "Dropbox refused the request").set_source(self);
         if temporary {
@@ -101,6 +110,18 @@ fn may_refuse(status: StatusCode) -> bool {
         status,
         StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT
     )
+}
+
+/// Whether an answer says that what the request names does not exist, as
+/// `OpenDAL` reads it.
+fn is_not_found(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::NOT_FOUND
+        || serde_json::from_slice::<ErrorAnswer>(body).is_ok_and(|answer| {
+            answer
+                .error_summary
+                .split('/')
+                .any(|tag| tag == "not_found")
+        })
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -270,7 +291,14 @@ fn unexpected(message: &str) -> opendal::Error {
 
 /// An HTTP transport for Dropbox that signs each request from a session,
 /// fails a refused one with a [`DropboxRefusal`] and hands on every other
-/// answer unchanged.
+/// answer unchanged, but for a listing's later page that is not found.
+///
+/// `OpenDAL` takes "not found" on any page for the listing's end. On the
+/// first it is a folder that does not exist, which has no files. On a later
+/// one the folder went away while it was listed, as when it is moved, and
+/// the pages before are not all of it: that fails the listing. The failure
+/// is permanent, since a retry begun anew could find no folder and return an
+/// empty listing for one that had files.
 pub(crate) struct SignedTransport<T> {
     transport: T,
     session: Arc<DropboxSession>,
@@ -285,6 +313,7 @@ impl<T> SignedTransport<T> {
 impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
     async fn fetch(&self, mut request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         *request.uri_mut() = self.session.addressed(request.uri())?;
+        let continues_listing = request.uri().path() == LIST_CONTINUE_PATH;
         let mut refused = None;
         loop {
             let token = self
@@ -300,7 +329,8 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
                 refused = Some(token);
                 continue;
             }
-            if !may_refuse(response.status()) {
+            let ends_listing = continues_listing && response.status() == StatusCode::NOT_FOUND;
+            if !may_refuse(response.status()) && !ends_listing {
                 return Ok(response);
             }
             let (parts, mut body) = response.into_parts();
@@ -309,6 +339,9 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
                 DropboxRefusal::from_answer(parts.status, &parts.headers, &body.to_bytes())
             {
                 return Err(refusal.into_error());
+            }
+            if continues_listing && is_not_found(parts.status, &body.to_bytes()) {
+                return Err(DropboxRefusal::ListingIncomplete.into_error());
             }
             let body = HttpBody::new(stream::iter([Ok(body)]), None);
             return Ok(Response::from_parts(parts, body));
@@ -407,10 +440,20 @@ pub(crate) mod tests {
         dropbox: &FakeDropbox,
         session: &Arc<DropboxSession>,
     ) -> opendal::Result<Response<HttpBody>> {
+        fetched_from(
+            dropbox,
+            session,
+            "https://content.dropboxapi.com/2/files/upload",
+        )
+    }
+
+    fn fetched_from(
+        dropbox: &FakeDropbox,
+        session: &Arc<DropboxSession>,
+        url: &str,
+    ) -> opendal::Result<Response<HttpBody>> {
         let transport = SignedTransport::new(dropbox.clone(), session.clone());
-        let request = Request::post("https://content.dropboxapi.com/2/files/upload")
-            .body(Buffer::from("pack"))
-            .unwrap();
+        let request = Request::post(url).body(Buffer::from("pack")).unwrap();
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -532,6 +575,45 @@ pub(crate) mod tests {
         let (dropbox, session) = (FakeDropbox::new(), session());
         dropbox.set(|state| state.answer = (status, None, body));
         let mut response = fetched(&dropbox, &session).unwrap();
+        assert_eq!(response.status(), status);
+        let read = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(response.body_mut().to_buffer())
+            .unwrap();
+        assert_eq!(read.to_vec(), body.as_bytes());
+    }
+
+    const LISTING: &str = "https://api.dropboxapi.com/2/files/list_folder";
+    const NEXT_PAGE: &str = "https://api.dropboxapi.com/2/files/list_folder/continue";
+
+    #[rstest]
+    #[case(409, r#"{"error_summary":"path/not_found/."}"#)]
+    #[case(404, "")]
+    fn a_later_page_not_found_fails_the_listing(#[case] status: u16, #[case] body: &'static str) {
+        let (dropbox, session) = (FakeDropbox::new(), session());
+        dropbox.set(|state| state.answer = (status, None, body));
+        let error = fetched_from(&dropbox, &session, NEXT_PAGE).err().unwrap();
+        assert_eq!(refusal(&error), Some(DropboxRefusal::ListingIncomplete));
+        assert_eq!(error.kind(), opendal::ErrorKind::Unexpected);
+        assert!(error.is_permanent());
+
+        // On the first page it is a folder that does not exist.
+        let first = fetched_from(&dropbox, &session, LISTING).unwrap();
+        assert_eq!(first.status(), status);
+    }
+
+    #[rstest]
+    #[case(200, r#"{"entries":[],"cursor":"not_found","has_more":false}"#)]
+    #[case(409, r#"{"error_summary":"reset/."}"#)]
+    #[case(500, "broken")]
+    fn any_other_later_page_is_handed_on_unchanged(
+        #[case] status: u16,
+        #[case] body: &'static str,
+    ) {
+        let (dropbox, session) = (FakeDropbox::new(), session());
+        dropbox.set(|state| state.answer = (status, None, body));
+        let mut response = fetched_from(&dropbox, &session, NEXT_PAGE).unwrap();
         assert_eq!(response.status(), status);
         let read = tokio::runtime::Builder::new_current_thread()
             .build()
