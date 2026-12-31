@@ -272,8 +272,8 @@ pub(crate) fn check_repository<S: Open>(
             report_unread(
                 unread,
                 || {
-                    be.list_after_failure(file_type)
-                        .map(|ids| ids.into_iter().collect())
+                    let listed = be.list_after_failure(file_type).ok().flatten()?;
+                    Some(listed.into_iter().collect())
                 },
                 |id, source| CheckError::ErrorReadingFile {
                     id,
@@ -401,7 +401,11 @@ fn packs_indexed_now(be: &impl DecryptReadBackend) -> Option<BTreeSet<PackId>> {
     );
     match packs {
         // the listing also tells whether the repository is still there
-        Ok(packs) => be.list_after_failure(FileType::Index).map(|_| packs),
+        Ok(packs) => be
+            .list_after_failure(FileType::Index)
+            .ok()
+            .flatten()
+            .map(|_| packs),
         Err(err) => {
             warn!("reading the index again fails: {}", err.display_log());
             None

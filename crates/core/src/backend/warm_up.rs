@@ -64,6 +64,10 @@ impl ReadBackend for WarmUpAccessBackend {
         // Delegate to the underlying backend
         self.be.warmup_path(tpe, id)
     }
+
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be.passed_failed_read(tpe, id);
+    }
 }
 
 impl WriteBackend for WarmUpAccessBackend {

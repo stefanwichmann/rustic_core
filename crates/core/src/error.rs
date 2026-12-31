@@ -356,6 +356,22 @@ impl RusticError {
         self.error_code.as_ref().is_some_and(|c| c.as_str() == code)
     }
 
+    /// Checks if the error is of [`Severity::Fatal`]
+    ///
+    /// An application's own backend attaches that severity to refuse a request because the
+    /// command is to end, as after a cancel. The engine then returns the error rather than
+    /// trying another way to what it asked for.
+    #[must_use]
+    pub fn is_fatal(&self) -> bool {
+        matches!(self.severity, Some(Severity::Fatal))
+    }
+
+    /// Checks if the error says that a blob's data arrived and is damaged, rather than that the
+    /// backend failed to read it
+    pub(crate) fn is_damaged_blob(&self) -> bool {
+        self.is_code("C004") || matches!(self.kind, ErrorKind::Cryptography)
+    }
+
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code("C002")

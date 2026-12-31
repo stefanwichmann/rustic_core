@@ -211,6 +211,23 @@ pub trait ReadBackend: Send + Sync + 'static {
     fn forget_cached(&self, _tpe: FileType, _id: &Id) -> bool {
         false
     }
+
+    /// Tells the backend that the engine got past one failed read of the given file, so that
+    /// failure is not what ends the command: it read what it wanted elsewhere, or a later
+    /// request was refused first (see [`RusticError::is_fatal`]).
+    ///
+    /// An application's own backend can so tell the failure a command ended with from the others
+    /// it saw. The engine calls it once for each failed read, after the failure was returned, and
+    /// before the command ends. Two cases differ. A pack that is read through a cache and arrived
+    /// shorter than the index says can be reported too, so a backend may have no failure to a
+    /// call. And where a refusal ends the reading of a listing's files, the failures of the reads
+    /// that ran beside the one the engine was at are not reported. The default does nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the file.
+    /// * `id` - The id of the file.
+    fn passed_failed_read(&self, _tpe: FileType, _id: &Id) {}
 }
 
 /// Trait for Searching in a backend.
@@ -431,6 +448,7 @@ mock! {
         ) -> RusticResult<Bytes>;
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String;
         fn forget_cached(&self, tpe: FileType, id: &Id) -> bool;
+        fn passed_failed_read(&self, tpe: FileType, id: &Id);
     }
 
     impl WriteBackend for Backend {
@@ -498,6 +516,9 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     }
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         self.deref().forget_cached(tpe, id)
+    }
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.deref().passed_failed_read(tpe, id);
     }
 }
 

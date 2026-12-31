@@ -111,6 +111,11 @@ impl<BE: WriteBackend> ReadBackend for ConcurrencyBackend<BE> {
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         self.be.forget_cached(tpe, id)
     }
+
+    // asks nothing of the backend, so it takes no slot
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be.passed_failed_read(tpe, id);
+    }
 }
 
 impl<BE: WriteBackend> WriteBackend for ConcurrencyBackend<BE> {
@@ -184,6 +189,10 @@ impl ReadBackend for Arc<dyn ConcurrentWriteBackend> {
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         self.deref().forget_cached(tpe, id)
     }
+
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.deref().passed_failed_read(tpe, id);
+    }
 }
 
 impl WriteBackend for Arc<dyn ConcurrentWriteBackend> {
@@ -235,5 +244,17 @@ mod tests {
             FileType::Pack,
             &Id::default()
         ));
+    }
+
+    #[test]
+    fn a_read_the_engine_got_past_reaches_the_wrapped_backend() {
+        let mut back = MockBackend::new();
+        _ = back
+            .expect_passed_failed_read()
+            .times(1)
+            .returning(|_, _| ());
+        let be: Arc<dyn ConcurrentWriteBackend> =
+            Arc::new(ConcurrencyBackend::new_with_default(back));
+        ReadBackend::passed_failed_read(&be, FileType::Pack, &Id::default());
     }
 }

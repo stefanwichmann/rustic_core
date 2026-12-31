@@ -17,7 +17,7 @@ use rustic_core::{
     BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, FileType, Id,
     IndexedFullStatus, KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend,
     RepairIndexOptions, Repository, RepositoryBackends, RepositoryOptions, RusticError,
-    RusticResult, WriteBackend,
+    RusticResult, Severity, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -45,10 +45,18 @@ pub(super) struct Hooked {
     before_pack_read: Mutex<Option<Hook>>,
     /// Lists nothing and reads nothing, as a missing folder does.
     gone: AtomicBool,
+    /// Refuses every request, as after a cancel.
+    refused: AtomicBool,
+    /// Refuses every request once a read failed.
+    refuse_after_failure: AtomicBool,
     /// Fails every read of a file it still lists.
     dead: AtomicBool,
     /// The reads of whole files asked for.
     reads: AtomicUsize,
+    /// The reads of whole files that failed.
+    failed: Mutex<Vec<(FileType, Id)>>,
+    /// The failed reads the engine said it got past.
+    passed: Mutex<Vec<(FileType, Id)>>,
 }
 
 impl std::fmt::Debug for Hooked {
@@ -65,9 +73,22 @@ impl Hooked {
             before_pack_list: Mutex::new(None),
             before_pack_read: Mutex::new(None),
             gone: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            refuse_after_failure: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
+            failed: Mutex::new(Vec::new()),
+            passed: Mutex::new(Vec::new()),
         })
+    }
+
+    fn refusal(&self) -> RusticResult<()> {
+        if self.refused.load(Ordering::SeqCst) {
+            return Err(
+                RusticError::new(ErrorKind::Backend, "cancelled").attach_severity(Severity::Fatal)
+            );
+        }
+        Ok(())
     }
 
     fn after_listing(&self, tpe: FileType, hook: impl FnOnce() + Send + 'static) {
@@ -81,6 +102,7 @@ impl ReadBackend for Hooked {
     }
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        self.refusal()?;
         if tpe == FileType::Pack
             && let Some(hook) = self.before_pack_list.lock().unwrap().take()
         {
@@ -107,11 +129,21 @@ impl ReadBackend for Hooked {
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.refusal()?;
         _ = self.reads.fetch_add(1, Ordering::SeqCst);
         if self.gone.load(Ordering::SeqCst) || self.dead.load(Ordering::SeqCst) {
             return Err(RusticError::new(ErrorKind::Backend, "read refused"));
         }
-        self.inner.read_full(tpe, id)
+        self.inner.read_full(tpe, id).inspect_err(|_| {
+            self.failed.lock().unwrap().push((tpe, *id));
+            if self.refuse_after_failure.load(Ordering::SeqCst) {
+                self.refused.store(true, Ordering::SeqCst);
+            }
+        })
+    }
+
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.passed.lock().unwrap().push((tpe, *id));
     }
 
     fn read_partial(
@@ -282,6 +314,15 @@ fn repair_index_keeps_a_pack_written_between_its_listings() -> Result<()> {
     every_file_reads(&after)
 }
 
+/// The ids of `reads`, all of index files.
+fn sorted_index_files(reads: &Mutex<Vec<(FileType, Id)>>) -> Vec<Id> {
+    let reads = reads.lock().unwrap();
+    assert!(reads.iter().all(|(tpe, _)| *tpe == FileType::Index));
+    let mut ids: Vec<_> = reads.iter().map(|(_, id)| *id).collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Right after the first client lists the index files, the second rewrites
 /// the index as prune does: new index files first, then the old ones removed.
 fn rewrite_index_after_listing(hooked: &Hooked, second: Repository<OpenStatus>) {
@@ -290,6 +331,26 @@ fn rewrite_index_after_listing(hooked: &Hooked, second: Repository<OpenStatus>) 
             .repair_index(&RepairIndexOptions::default().read_all(true), false)
             .expect("the second client's index rewrite");
     });
+}
+
+/// A listing that is refused after an index file was gone ends the load with
+/// the refusal, not with the file's failed read, and the backend is told of
+/// that read.
+#[test]
+fn an_index_load_hands_on_the_refusal_of_the_listing_after_a_replaced_file() -> Result<()> {
+    // One index file, so no other read fails beside it.
+    let (hooked, first, second, _) = two_clients(&["a"])?;
+    rewrite_index_after_listing(&hooked, second);
+    hooked.refuse_after_failure.store(true, Ordering::SeqCst);
+
+    let Err(err) = first.to_indexed() else {
+        panic!("the index load is refused");
+    };
+    assert!(err.is_fatal(), "{}", err.display_log());
+    let failed = sorted_index_files(&hooked.failed);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(sorted_index_files(&hooked.passed), failed);
+    Ok(())
 }
 
 /// An index file another client replaces between this client's listing and
@@ -303,6 +364,11 @@ fn index_load_survives_an_index_file_replaced_after_the_listing() -> Result<()> 
         Ok(indexed) => indexed,
         Err(err) => panic!("the index load fails: {}", err.display_log()),
     };
+    // The backend was told of each failed read the load got past.
+    let failed = sorted_index_files(&hooked.failed);
+    let passed = sorted_index_files(&hooked.passed);
+    assert!(!failed.is_empty());
+    assert_eq!(passed, failed);
     // Every file reads through the loaded index.
     every_file_reads(&indexed)
 }

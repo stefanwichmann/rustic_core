@@ -74,6 +74,15 @@ pub(crate) fn verify_file_id(tpe: FileType, id: &Id, data: &[u8]) -> RusticResul
     .attach_error_code("C004"))
 }
 
+/// The listed files another client removed before they were read.
+#[derive(Debug, Default)]
+pub struct RemovedFiles {
+    /// Their ids.
+    ids: Vec<Id>,
+    /// The error of the first of them.
+    first: Option<Box<RusticError>>,
+}
+
 pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
     /// Decrypts the given data.
     ///
@@ -296,25 +305,42 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
     /// # Arguments
     ///
     /// * `tpe` - The type of the files to list.
-    fn list_after_failure(&self, tpe: FileType) -> Option<Vec<Id>> {
+    ///
+    /// # Errors
+    ///
+    /// * If the listing is refused because the command is to end.
+    fn list_after_failure(&self, tpe: FileType) -> RusticResult<Option<Vec<Id>>> {
         let list = || -> RusticResult<_> {
             let files = self.list(tpe)?;
             // after the files, so it speaks for the repository they were listed in
             Ok((files, !self.list(FileType::Config)?.is_empty()))
         };
         match list() {
-            Ok((files, true)) => Some(files),
+            Ok((files, true)) => Ok(Some(files)),
             Ok((_, false)) => {
                 warn!("the repository's config is gone, so the repository is not there");
-                None
+                Ok(None)
             }
+            Err(refusal) if refusal.is_fatal() => Err(refusal),
             Err(err) => {
                 warn!(
                     "listing the {tpe} files after a failed read fails: {}",
                     err.display_log()
                 );
-                None
+                Ok(None)
             }
+        }
+    }
+
+    /// Tells the backend that the engine got past the failed reads of the `removed` files.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files.
+    /// * `removed` - The ids of the files.
+    fn passed_removed(&self, tpe: FileType, removed: &[Id]) {
+        for id in removed {
+            self.passed_failed_read(tpe, id);
         }
     }
 
@@ -334,36 +360,55 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
     ///
     /// * If a file could not be read and is still listed, or the repository is not there.
     /// * If `add` fails.
+    /// * The refusal, if a listing after a failed read is refused because the command is to end.
+    ///
+    /// The backend is then told of the removed files' failed reads, and in the last case of the
+    /// one the listing was for.
     ///
     /// # Returns
     ///
-    /// The first error of a file that was removed, or `None` if every file was read.
+    /// The files that were removed, none if every file was read.
     fn read_present<F: RepoFile>(
         &self,
         list: Vec<F::Id>,
         p: &Progress,
         mut add: impl FnMut(F::Id, F) -> RusticResult<()>,
-    ) -> RusticResult<Option<Box<RusticError>>> {
-        let mut removed = None;
+    ) -> RusticResult<RemovedFiles> {
+        let mut removed = RemovedFiles::default();
         let mut listed: Option<BTreeSet<Id>> = None;
-        for (id, file) in self.stream_read(list, p, |id, file: RusticResult<F>| (id, file))? {
-            match file {
-                Ok(file) => add(id, file)?,
-                Err(err) => {
-                    // the listing taken after an earlier failure may already lack this file
-                    if listed.as_ref().is_none_or(|listed| listed.contains(&*id)) {
-                        match self.list_after_failure(F::TYPE) {
-                            Some(now) if !now.contains(&*id) => {
-                                listed = Some(now.into_iter().collect());
+        let read = || {
+            for (id, file) in self.stream_read(list, p, |id, file: RusticResult<F>| (id, file))? {
+                match file {
+                    Ok(file) => add(id, file)?,
+                    Err(err) if err.is_fatal() => return Err(err),
+                    Err(err) => {
+                        // the listing taken after an earlier failure may already lack this file
+                        if listed.as_ref().is_none_or(|listed| listed.contains(&*id)) {
+                            match self.list_after_failure(F::TYPE) {
+                                Ok(Some(now)) if !now.contains(&*id) => {
+                                    listed = Some(now.into_iter().collect());
+                                }
+                                Ok(_) => return Err(err),
+                                Err(refusal) => {
+                                    removed.ids.push(*id);
+                                    return Err(refusal);
+                                }
                             }
-                            _ => return Err(err),
+                        }
+                        removed.ids.push(*id);
+                        if removed.first.is_none() {
+                            removed.first = Some(err);
                         }
                     }
-                    removed = removed.or(Some(err));
                 }
             }
+            Ok(())
+        };
+        let result = read();
+        if result.is_err() {
+            self.passed_removed(F::TYPE, &removed.ids);
         }
-        Ok(removed)
+        result.map(|()| removed)
     }
 
     /// Reads every file of a type but those `known`, and lists again when another client
@@ -409,7 +454,7 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
                 _ = files.insert(*id, (id, file));
                 Ok(())
             })?;
-            let Some(err) = removed else {
+            let Some(err) = removed.first else {
                 let files = list.iter().filter_map(|id| files.remove(id)).collect();
                 return Ok((list, files));
             };
@@ -421,10 +466,12 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
                 F::TYPE,
                 err.display_log()
             );
-            let Some(now) = self.list_after_failure(F::TYPE) else {
+            let now = self.list_after_failure(F::TYPE);
+            if matches!(now, Ok(None)) {
                 return Err(err);
-            };
-            list = now;
+            }
+            self.passed_removed(F::TYPE, &removed.ids);
+            list = now?.unwrap_or_default();
             attempt += 1;
         }
     }
@@ -461,8 +508,8 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
         loop {
             let mut state = init();
             let ids = list.iter().map(|id| F::Id::from(*id)).collect();
-            let Some(err) = self.read_present::<F>(ids, p, |id, file| add(&mut state, id, file))?
-            else {
+            let removed = self.read_present::<F>(ids, p, |id, file| add(&mut state, id, file))?;
+            let Some(err) = removed.first else {
                 return Ok(state);
             };
             if attempt == constants::MAX_LISTING_ATTEMPTS {
@@ -473,10 +520,12 @@ pub trait DecryptReadBackend: ConcurrentReadBackend + Clone + 'static {
                 F::TYPE,
                 err.display_log()
             );
-            let Some(now) = self.list_after_failure(F::TYPE) else {
+            let now = self.list_after_failure(F::TYPE);
+            if matches!(now, Ok(None)) {
                 return Err(err);
-            };
-            list = now;
+            }
+            self.passed_removed(F::TYPE, &removed.ids);
+            list = now?.unwrap_or_default();
             attempt += 1;
         }
     }
@@ -1007,6 +1056,10 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
 
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         self.be.forget_cached(tpe, id)
+    }
+
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be.passed_failed_read(tpe, id);
     }
 }
 

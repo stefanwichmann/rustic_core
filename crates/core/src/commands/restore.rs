@@ -30,7 +30,7 @@ use crate::{
     blob::{BlobId, BlobLocation, BlobLocations, BlobType, DataId},
     concurrency::ConcurrencyClass,
     error::{ErrorKind, RusticError, RusticResult},
-    index::{IndexEntry, ReadIndex},
+    index::{IndexEntry, ReadIndex, read_other_copy},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
@@ -591,23 +591,8 @@ fn restore_contents<S: Open>(
     // A blob that fails to read from its pack is read from another copy the index holds, as
     // restic's `LoadBlob` tries every location of a blob; `None` where no other copy reads.
     let from_other_copy = |pack_id: &PackId, id: &DataId, err: &RusticError| {
-        let copies = others.get(id)?;
-        warn!(
-            "reading blob {id} from pack {pack_id} failed, reading another copy: {}",
-            err.display_log()
-        );
-        copies.iter().find_map(|entry| {
-            entry
-                .read_data(be, &BlobId::from(**id))
-                .inspect_err(|other_err| {
-                    warn!(
-                        "reading blob {id} from pack {} failed too: {}",
-                        entry.pack,
-                        other_err.display_log()
-                    );
-                })
-                .ok()
-        })
+        let copies = others.get(id)?.iter().copied();
+        read_other_copy(be, &BlobId::from(**id), pack_id, err, copies)
     };
 
     // first create needed empty files, as they are not created later.
@@ -729,7 +714,7 @@ fn restore_contents<S: Open>(
                         // a pack that fails to read is read blob by blob from other copies
                         let (read_data, mut read_err) = match read_data {
                             Ok(read_data) => (Some(read_data), None),
-                            Err(err) if from_file.is_some() => {
+                            Err(err) if from_file.is_some() || err.is_fatal() => {
                                 fail(err);
                                 return;
                             }
@@ -758,22 +743,35 @@ fn restore_contents<S: Open>(
                             });
                             let data = match decoded {
                                 Some(Ok(data)) => data,
-                                Some(Err(err)) => {
-                                    if let Some(data) = from_other_copy(&pack_id, &id, &err) {
-                                        data
-                                    } else {
+                                Some(Err(err)) => match from_other_copy(&pack_id, &id, &err) {
+                                    Some(Ok(data)) => data,
+                                    Some(Err(refusal)) => {
+                                        fail(refusal);
+                                        return;
+                                    }
+                                    None => {
                                         fail(err);
                                         return;
                                     }
-                                }
+                                },
                                 None => {
                                     let err =
                                         read_err.as_deref().expect("a failed read has its error");
-                                    if let Some(data) = from_other_copy(&pack_id, &id, err) {
-                                        data
-                                    } else {
-                                        fail(read_err.take().expect("a failed read has its error"));
-                                        return;
+                                    match from_other_copy(&pack_id, &id, err) {
+                                        Some(Ok(data)) => data,
+                                        Some(Err(refusal)) => {
+                                            be.passed_failed_read(FileType::Pack, &pack_id);
+                                            fail(refusal);
+                                            return;
+                                        }
+                                        None => {
+                                            fail(
+                                                read_err
+                                                    .take()
+                                                    .expect("a failed read has its error"),
+                                            );
+                                            return;
+                                        }
                                     }
                                 }
                             };
@@ -835,6 +833,10 @@ fn restore_contents<S: Open>(
                                     write();
                                 }
                             }
+                        }
+                        // every blob of the failed read came from another copy
+                        if read_err.is_some() {
+                            be.passed_failed_read(FileType::Pack, &pack_id);
                         }
                     });
                 }

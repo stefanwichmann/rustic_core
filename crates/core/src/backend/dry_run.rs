@@ -121,6 +121,10 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         self.be.forget_cached(tpe, id)
     }
+
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be.passed_failed_read(tpe, id);
+    }
 }
 
 impl<BE: DecryptFullBackend> DecryptWriteBackend for DryRunBackend<BE> {

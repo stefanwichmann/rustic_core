@@ -79,6 +79,15 @@ impl ReadBackend for HotColdBackend {
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
         self.be.warmup_path(tpe, id)
     }
+
+    // The hot part answers every read but a data pack's. Which kind of pack it was is not said, so
+    // both parts are told; the one that failed no read of it has nothing to do.
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be_hot.passed_failed_read(tpe, id);
+        if tpe == FileType::Pack {
+            self.be.passed_failed_read(tpe, id);
+        }
+    }
 }
 
 impl WriteBackend for HotColdBackend {

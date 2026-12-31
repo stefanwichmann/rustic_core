@@ -227,6 +227,10 @@ impl ReadBackend for CachedBackend {
         }
     }
 
+    fn passed_failed_read(&self, tpe: FileType, id: &Id) {
+        self.be.passed_failed_read(tpe, id);
+    }
+
     /// Removes the cached copy of the given file, so the next read takes it
     /// from the backend and caches it again, and says whether there was one.
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
