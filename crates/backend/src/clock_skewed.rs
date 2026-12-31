@@ -26,7 +26,8 @@ const ALLOWED_SKEW: Duration = Duration::from_mins(15);
 /// The `OpenDAL` backend puts it in the source chain of the error a refused
 /// request ends with.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
-#[error("the time the request is signed with lies too far from the service's: {}{}",
+#[error("the time the request is signed with lies too far from the service's{}: {}{}",
+    if *.signature_expired { ", though the clocks agree" } else { "" },
     .code.as_ref().map_or_else(|| "a 403 without a body, inferred from its Date".to_string(), |code| format!("a 403 with the code {code}")),
     .request_id.as_ref().map_or_else(String::new, |id| format!(", request ID {id}")))]
 #[non_exhaustive]
@@ -39,10 +40,15 @@ pub struct ClockSkewed {
     /// The ID the service gave the request, from the answer's
     /// `x-amz-request-id`.
     pub request_id: Option<String>,
+    /// Whether the two clocks agree and only the signature is old, as when
+    /// the machine slept between signing a request and sending it. The same
+    /// request signed again is then accepted, and no clock is to be set.
+    pub signature_expired: bool,
 }
 
 /// When a request was signed: by this machine's clock, as the request says,
-/// and by a clock nobody sets, for how long ago that is.
+/// and by a clock nobody sets, for how long ago that is. The second stands
+/// still while a Mac sleeps.
 #[derive(Clone, Copy, Debug)]
 pub struct Signed {
     time: SystemTime,
@@ -73,6 +79,23 @@ impl Signed {
         };
         beyond(self.time, server) || beyond(server, now)
     }
+
+    /// Whether the refusal that came at `time` is owed to the signature's age
+    /// alone: the service's clock and this machine's agree now, and the
+    /// signature lies too far from both. A new signature that is refused all
+    /// the same is not old, so a retry does not repeat for ever.
+    fn is_expired(&self, time: ServerTime) -> bool {
+        // Both are whole seconds, so a difference just over the limit can
+        // read as the limit itself.
+        distance(time.server, time.local) <= ALLOWED_SKEW
+            && distance(time.server, self.time) >= ALLOWED_SKEW
+    }
+}
+
+/// How far apart two times lie, whichever is the later.
+fn distance(one: SystemTime, other: SystemTime) -> Duration {
+    one.duration_since(other)
+        .unwrap_or_else(|err| err.duration())
 }
 
 impl ClockSkewed {
@@ -83,7 +106,7 @@ impl ClockSkewed {
     /// a `403` without a body, as an answer to a `HEAD` has none, to a
     /// request `signed` more than 15 minutes from `time`, the answer's. The
     /// second is inferred: a wrong key reads as the same while the clock is
-    /// that far off.
+    /// that far off, or the signature that old.
     #[must_use]
     pub fn from_answer(
         status: StatusCode,
@@ -99,6 +122,8 @@ impl ClockSkewed {
         let code = element(&body, "Code").filter(|code| *code == "RequestTimeTooSkewed");
         let inferred = body.is_empty()
             && matches!((signed, time), (Some(signed), Some(time)) if signed.is_skewed(time.server));
+        let signature_expired =
+            matches!((signed, time), (Some(signed), Some(time)) if signed.is_expired(time));
         (code.is_some() || inferred).then(|| Self {
             time,
             code: code.map(str::to_string),
@@ -106,13 +131,15 @@ impl ClockSkewed {
                 .get("x-amz-request-id")
                 .and_then(|id| id.to_str().ok())
                 .map(str::to_string),
+            signature_expired,
         })
     }
 }
 
 /// An HTTP transport for an S3 service that notes each answer's time, fails
 /// a request refused for its time with a [`ClockSkewed`] and hands on every
-/// other answer unchanged.
+/// other answer unchanged. The failure is temporary where only the signature
+/// was old, since each retry is signed anew.
 pub(crate) struct ClockCheckedTransport<T> {
     pub(crate) inner: T,
     pub(crate) clock: Arc<ServerClock>,
@@ -134,13 +161,19 @@ impl<T: HttpTransport> HttpTransport for ClockCheckedTransport<T> {
         if let Some(refusal) =
             ClockSkewed::from_answer(parts.status, &parts.headers, &body.to_bytes(), time, signed)
         {
-            // Permanent, as `OpenDAL` makes a new error: a retry is signed by
-            // the same clock.
-            return Err(opendal::Error::new(
+            let expired = refusal.signature_expired;
+            let error = opendal::Error::new(
                 opendal::ErrorKind::Unexpected,
                 "the S3 service refused the request's time",
             )
-            .set_source(refusal));
+            .set_source(refusal);
+            // Otherwise permanent, as `OpenDAL` makes a new error: a retry is
+            // signed by the same clock.
+            return Err(if expired {
+                error.set_temporary()
+            } else {
+                error
+            });
         }
         let body = HttpBody::new(stream::iter([Ok(body)]), None);
         Ok(http::Response::from_parts(parts, body))
@@ -195,10 +228,11 @@ mod tests {
         in_minutes(minutes, "%a, %d %b %Y %T GMT")
     }
 
-    /// What a request signed now ends with, and the time noted.
+    /// What a request signed `signed` minutes from now, or unsigned, ends
+    /// with, and the time noted.
     fn fetched(
         answer: Answering,
-        signed: bool,
+        signed: Option<i64>,
     ) -> (
         opendal::Result<http::Response<HttpBody>>,
         Option<ServerTime>,
@@ -208,9 +242,9 @@ mod tests {
             clock: ServerClock::new(),
         };
         let mut request = http::Request::new(Buffer::new());
-        if signed {
-            let now = in_minutes(0, "%Y%m%dT%H%M%SZ").parse().unwrap();
-            _ = request.headers_mut().insert("x-amz-date", now);
+        if let Some(minutes) = signed {
+            let time = in_minutes(minutes, "%Y%m%dT%H%M%SZ").parse().unwrap();
+            _ = request.headers_mut().insert("x-amz-date", time);
         }
         let answer = block_on(transport.fetch(request));
         (answer, transport.clock.latest())
@@ -229,10 +263,11 @@ mod tests {
         #[case] date: Option<String>,
         #[case] body: &'static str,
     ) {
-        let (answer, noted) = fetched(Answering(403, date, body), true);
+        let (answer, noted) = fetched(Answering(403, date, body), Some(0));
         let error = answer.err().unwrap();
         let refusal = error.source().unwrap().downcast_ref::<ClockSkewed>();
         assert_eq!(refusal.unwrap().time, noted);
+        assert!(!refusal.unwrap().signature_expired);
         assert!(error.is_permanent());
         let means = if body.is_empty() {
             "a 403 without a body, inferred from its Date"
@@ -241,6 +276,39 @@ mod tests {
         };
         let details = format!("{means}, request ID 4442587FB7D0A2F9");
         assert!(error.to_string().ends_with(&details), "{error}");
+    }
+
+    #[rstest]
+    // The clocks agree and the signature is old, as after a sleep, or lies
+    // ahead, as after the clock was set back.
+    #[case(-60, 0, SKEWED, true)]
+    #[case(-60, 0, "", true)]
+    #[case(60, 0, SKEWED, true)]
+    #[case(60, 0, "", true)]
+    #[case(-60, 14, SKEWED, true)]
+    #[case(-60, -14, "", true)]
+    #[case(-15, 0, SKEWED, true)]
+    // The signature is young, whatever the clocks: another one is refused too.
+    #[case(-14, 0, SKEWED, false)]
+    // The clocks differ, however old the signature is.
+    #[case(-60, 60, SKEWED, false)]
+    #[case(-60, 60, "", false)]
+    #[case(-60, -17, SKEWED, false)]
+    fn a_refusal_is_temporary_where_only_the_signature_is_old(
+        #[case] signed: i64,
+        #[case] server: i64,
+        #[case] body: &'static str,
+        #[case] temporary: bool,
+    ) {
+        let (answer, _) = fetched(Answering(403, Some(date(server)), body), Some(signed));
+        let error = answer.err().unwrap();
+        let refusal = error.source().unwrap().downcast_ref::<ClockSkewed>();
+        assert_eq!(refusal.unwrap().signature_expired, temporary);
+        assert_eq!(error.is_temporary(), temporary);
+        assert_eq!(
+            error.to_string().contains("though the clocks agree"),
+            temporary
+        );
     }
 
     #[rstest]
@@ -260,7 +328,7 @@ mod tests {
         #[case] body: &'static str,
         #[case] signed: bool,
     ) {
-        let (answer, _) = fetched(Answering(status, date.clone(), body), signed);
+        let (answer, _) = fetched(Answering(status, date.clone(), body), signed.then_some(0));
         let mut response = answer.unwrap();
         assert_eq!(response.status(), status);
         let header = response.headers().get(DATE).cloned();
