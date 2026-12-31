@@ -180,6 +180,25 @@ impl<T: HttpTransport> HttpTransport for ClockCheckedTransport<T> {
     }
 }
 
+/// An HTTP transport that notes each answer's time and hands every answer on.
+#[cfg(feature = "opendal-dropbox")]
+pub(crate) struct ClockNotingTransport<T> {
+    pub(crate) inner: T,
+    pub(crate) clock: Arc<ServerClock>,
+}
+
+#[cfg(feature = "opendal-dropbox")]
+impl<T: HttpTransport> HttpTransport for ClockNotingTransport<T> {
+    async fn fetch(
+        &self,
+        request: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        let response = self.inner.fetch(request).await?;
+        _ = self.clock.note(response.headers());
+        Ok(response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
@@ -248,6 +267,24 @@ mod tests {
         }
         let answer = block_on(transport.fetch(request));
         (answer, transport.clock.latest())
+    }
+
+    #[cfg(feature = "opendal-dropbox")]
+    #[rstest]
+    #[case(200)]
+    #[case(401)]
+    #[case(503)]
+    fn an_answers_time_is_noted_whatever_its_status(#[case] status: u16) {
+        for date in [Some(date(60)), None] {
+            let dated = date.is_some();
+            let transport = ClockNotingTransport {
+                inner: Answering(status, date, "body"),
+                clock: ServerClock::new(),
+            };
+            let answer = block_on(transport.fetch(http::Request::new(Buffer::new()))).unwrap();
+            assert_eq!(answer.status(), status);
+            assert_eq!(transport.clock.latest().is_some(), dated);
+        }
     }
 
     #[rstest]

@@ -6,6 +6,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
     str::FromStr,
+    time::{Duration, Instant},
 };
 
 use bytesize::ByteSize;
@@ -133,6 +134,17 @@ pub struct PruneOptions {
     /// * If you specify snapshots which are not deleted, running the resulting `PrunePlan`
     ///   will remove data which is used within those snapshots!
     pub ignore_snaps: Vec<SnapshotId>,
+
+    #[cfg_attr(feature = "clap", clap(skip))]
+    /// The time it is as [`Repository::prune_plan`](crate::Repository::prune_plan) is called, from
+    /// an application that has checked it, for instance against its server's. Default: this
+    /// computer's.
+    ///
+    /// Which marks are past `keep_marked`, and which packs past `keep_pack`, is judged by it. New
+    /// marks are dated by it and by how long the prune has run since. This computer's clock then
+    /// decides neither, but where it runs ahead meanwhile the marks are dated later, so that their
+    /// packs are kept longer.
+    pub now: Option<ZonedDateTime>,
 }
 
 impl Default for PruneOptions {
@@ -150,6 +162,7 @@ impl Default for PruneOptions {
             repack_cacheable_only: None,
             no_resize: false,
             ignore_snaps: Vec::new(),
+            now: None,
         }
     }
 }
@@ -554,11 +567,57 @@ enum RepackReason {
 /// still to visit: a data and a tree blob with one id are two blobs.
 type UsedBlobs = BlobTypeMap<BTreeMap<BlobId, u8>>;
 
+/// The time a prune dates its marks by: the time given as it began, and how long ago that is.
+#[derive(Debug, Clone, Copy)]
+struct PruneClock {
+    /// The time it was as the prune began, as the application gave it or as this computer's clock
+    /// read then
+    began: Timestamp,
+    /// This computer's clock as the prune began
+    clock: Timestamp,
+    /// The same moment by a clock that nobody sets
+    running: Instant,
+}
+
+impl PruneClock {
+    /// Starts at `now`, or without it at the time of this computer's clock.
+    fn start(now: Option<&ZonedDateTime>) -> Self {
+        let clock = Timestamp::now();
+        Self {
+            began: now.map_or(clock, ZonedDateTime::timestamp),
+            clock,
+            running: Instant::now(),
+        }
+    }
+
+    /// The time it is, given what both clocks say has passed.
+    ///
+    /// The longer one counts, as a mark dated too early lets its pack be deleted too soon, and one
+    /// dated too late only keeps it longer. This computer's clock can be set back during the prune,
+    /// and the running clock stands still while a Mac sleeps.
+    fn after(&self, by_clock: Duration, by_running: Duration) -> Timestamp {
+        self.began
+            .saturating_add(by_clock.max(by_running))
+            .unwrap_or(Timestamp::MAX)
+    }
+
+    /// The time it is now.
+    fn now(&self) -> Timestamp {
+        let by_clock = Timestamp::now().duration_since(self.clock);
+        self.after(
+            by_clock.try_into().unwrap_or(Duration::ZERO),
+            self.running.elapsed(),
+        )
+    }
+}
+
 /// A plan what should be repacked or removed by a `prune` run
 #[derive(Debug)]
 pub struct PrunePlan {
-    /// The time the plan was created
+    /// The time the marks and packs are judged by: the one given, or when the plan was created
     time: ZonedDateTime,
+    /// The time new marks are dated by
+    clock: PruneClock,
     /// The blobs which are used, by type and id
     used_ids: UsedBlobs,
     /// The ids of the existing packs
@@ -633,7 +692,8 @@ impl PrunePlan {
         });
 
         Self {
-            time: ZonedDateTime::now(),
+            time: opts.now.clone().unwrap_or_else(ZonedDateTime::now),
+            clock: PruneClock::start(opts.now.as_ref()),
             used_ids,
             existing_packs,
             repack_candidates: Vec::new(),
@@ -665,6 +725,8 @@ impl PrunePlan {
         repo: &Repository<S>,
         opts: &PruneOptions,
     ) -> RusticResult<Self> {
+        // before anything is read, so that new marks count the time the plan takes
+        let clock = PruneClock::start(opts.now.as_ref());
         let be = repo.dbe();
 
         let version = repo.config().version;
@@ -721,6 +783,7 @@ impl PrunePlan {
             total_size.map(|tpe, size| PackSizer::from_config(repo.config(), tpe, size));
 
         let mut pruner = Self::new(used_ids, existing_packs, index_files, opts, pack_sizer);
+        pruner.clock = clock;
         pruner.count_used_blobs();
         pruner.check()?;
         pruner.decide_packs();
@@ -1139,6 +1202,7 @@ pub(crate) fn prune_repository<S: Open>(
     repo.warm_up_wait(prune_plan.repack_packs().into_iter())?;
     let be = repo.dbe();
     let prune_time = prune_plan.time.timestamp();
+    let clock = prune_plan.clock;
 
     let mut indexer = Indexer::new_unindexed(be.clone());
     // The marked packs, written last; a new mark has no time yet, see `add_marks`.
@@ -1168,7 +1232,7 @@ pub(crate) fn prune_repository<S: Open>(
     }
 
     if prune_plan.index_files.is_empty() {
-        add_marks(&mut indexer, marks, prune_time)?;
+        add_marks(&mut indexer, marks, &clock)?;
         indexer.finalize()?;
         info!("nothing to do!");
         return Ok(());
@@ -1367,7 +1431,7 @@ pub(crate) fn prune_repository<S: Open>(
     }
     {
         let mut indexer = indexer.write().unwrap();
-        add_marks(&mut indexer, marks, prune_time)?;
+        add_marks(&mut indexer, marks, &clock)?;
         indexer.finalize()?;
     }
 
@@ -1403,7 +1467,7 @@ pub(crate) fn prune_repository<S: Open>(
 ///
 /// * `indexer` - The indexer to add the packs to
 /// * `marks` - The marked packs, without a time if the mark is new
-/// * `planned` - The time of the plan, which no new mark is dated before
+/// * `clock` - The time of the prune
 ///
 /// # Errors
 ///
@@ -1411,11 +1475,10 @@ pub(crate) fn prune_repository<S: Open>(
 fn add_marks<BE: DecryptWriteBackend>(
     indexer: &mut Indexer<BE>,
     marks: Vec<IndexPack>,
-    planned: Timestamp,
+    clock: &PruneClock,
 ) -> RusticResult<()> {
     for mut pack in marks {
-        // the clock can have been set back since
-        pack.set_time_if_unset(Timestamp::now().max(planned));
+        pack.set_time_if_unset(clock.now());
         indexer.add(pack)?;
     }
     Ok(())
@@ -1621,7 +1684,7 @@ fn collect_used_node_blobs(nodes: impl IntoIterator<Item = Node>, ids: &mut Used
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use bytes::Bytes;
     use rstest::rstest;
@@ -1633,7 +1696,9 @@ mod tests {
         blob::packer::Packer,
         commands::config::ConfigOptions,
         id::Id,
+        progress::{Progress, ProgressBars, ProgressType},
         repofile::MasterKey,
+        repository::OpenStatus,
     };
 
     /// The time a test pack was marked, relative to now.
@@ -1774,25 +1839,93 @@ mod tests {
         }
     }
 
-    /// A prune that ends a day after it was planned, as one that a computer slept through: its
-    /// marks are new, so the next prune, straight after it, keeps the packs.
-    ///
-    /// One whose computer's clock was set back a day meanwhile dates them by its plan.
-    #[rstest]
-    fn marks_are_dated_at_the_end_of_a_prune(
-        #[values(false, true)] set_back: bool,
-    ) -> RusticResult<()> {
+    /// A prune judges the marks by the time the application gives, whatever this computer's clock.
+    #[test]
+    fn marks_are_judged_by_the_time_given() {
+        let mut index = IndexFile::default();
+        let mut pack = data_pack(&[1_000]);
+        pack.mark = IndexMarkType::Delete;
+        pack.time = Some(Timestamp::now());
+        let existing_packs = BTreeMap::from([(pack.id, pack.pack_size())]);
+        index.add(pack);
+        let to_do = |now: Option<ZonedDateTime>| {
+            let opts = PruneOptions::default().now(now);
+            let mut plan = PrunePlan::new(
+                UsedBlobs::default(),
+                existing_packs.clone(),
+                vec![(IndexId::from(Id::random()), index.clone())],
+                opts,
+                BlobTypeMap::from_fn(|_| PackSizer::fixed(4 * 1024 * 1024)),
+            );
+            plan.decide_packs();
+            plan.index_packs[0].to_do
+        };
+        let hours = |hours: i64| Some(&ZonedDateTime::now() + Span::new().hours(hours));
+        assert_eq!(to_do(None), PackToDo::KeepMarkedDelete);
+        assert_eq!(to_do(hours(22)), PackToDo::KeepMarkedDelete);
+        assert_eq!(to_do(hours(24)), PackToDo::Delete);
+        assert_eq!(to_do(hours(-24)), PackToDo::KeepMarkedDelete);
+    }
+
+    /// New marks are dated by the time given and by the longer of what the two clocks say has
+    /// passed since: one stands still while a Mac sleeps, the other can be set back.
+    #[test]
+    fn a_new_mark_counts_from_the_time_given() {
+        let given: ZonedDateTime = "2026-07-02T12:00:00+02:00[+02:00]".parse().unwrap();
+        let clock = PruneClock::start(Some(&given));
+        let hour = Duration::from_hours(1);
+        for (by_clock, by_running, hours) in [
+            (Duration::ZERO, Duration::ZERO, 0),
+            (hour * 24, hour, 24),
+            (Duration::ZERO, hour, 1),
+        ] {
+            assert_eq!(
+                clock.after(by_clock, by_running),
+                given.timestamp() + Span::new().hours(hours)
+            );
+        }
+        assert_eq!(clock.after(Duration::MAX, Duration::ZERO), Timestamp::MAX);
+        let now = clock.now();
+        assert!(given.timestamp() <= now && now < given.timestamp() + Span::new().minutes(1));
+
+        // set back an hour since
+        let mut clock = PruneClock::start(None);
+        clock.clock += Span::new().hours(1);
+        assert!(clock.now() >= clock.began);
+    }
+
+    /// A repository with one pack in the index that no snapshot uses, and one in no index.
+    fn repo_with_two_unused_packs() -> RusticResult<(Arc<dyn WriteBackend>, Repository<OpenStatus>)>
+    {
+        repo_with_steps(Steps::default())
+    }
+
+    /// Notes when each step of a command began.
+    #[derive(Clone, Debug, Default)]
+    struct Steps(Arc<Mutex<Vec<Instant>>>);
+
+    impl ProgressBars for Steps {
+        fn progress(&self, _: ProgressType, _: &str) -> Progress {
+            self.0.lock().unwrap().push(Instant::now());
+            Progress::hidden()
+        }
+    }
+
+    /// The same, telling `steps` of each command's.
+    fn repo_with_steps(
+        steps: Steps,
+    ) -> RusticResult<(Arc<dyn WriteBackend>, Repository<OpenStatus>)> {
         let back: Arc<dyn WriteBackend> = Arc::new(memory_backend());
-        let repo = Repository::new(
+        let repo = Repository::new_with_progress(
             &RepositoryOptions::default().no_cache(true),
             &RepositoryBackends::new(back.clone(), None),
+            steps,
         )?
         .init(
             &Credentials::Masterkey(MasterKey::new()),
             &KeyOptions::default(),
             &ConfigOptions::default(),
         )?;
-        // one pack in the index that no snapshot uses, and one in no index
         let indexer = Indexer::new(repo.dbe().clone()).into_shared();
         let packer = Packer::new(
             repo.dbe().clone(),
@@ -1805,11 +1938,55 @@ mod tests {
         indexer.write().unwrap().finalize()?;
         let unindexed = Id::random();
         back.write_bytes(FileType::Pack, &unindexed, false, vec![0; 100].into())?;
+        Ok((back, repo))
+    }
 
+    /// The marks of a prune are dated by the time the application gave it.
+    #[test]
+    fn marks_are_dated_by_the_time_given() -> RusticResult<()> {
+        let (_, repo) = repo_with_two_unused_packs()?;
+        let in_hours = |hours: i64| {
+            PruneOptions::default().now(&ZonedDateTime::now() + Span::new().hours(hours))
+        };
+        let opts = in_hours(100);
+        repo.prune(&opts, repo.prune_plan(&opts)?)?;
+        for (hours, keep, remove) in [(122, 2, 0), (124, 0, 2)] {
+            let stats = repo.prune_plan(&in_hours(hours))?.stats.packs_to_delete;
+            assert_eq!((stats.keep, stats.remove), (keep, remove));
+        }
+        Ok(())
+    }
+
+    /// The time given is that of the call, so what the plan takes to read counts for the marks.
+    #[test]
+    fn the_time_given_counts_from_before_the_plan_reads() -> RusticResult<()> {
+        let steps = Steps::default();
+        let (_, repo) = repo_with_steps(steps.clone())?;
+        steps.0.lock().unwrap().clear();
+        let plan = repo.prune_plan(&PruneOptions::default().now(ZonedDateTime::now()))?;
+        assert!(plan.clock.running <= steps.0.lock().unwrap()[0]);
+        Ok(())
+    }
+
+    /// A prune that ends a day after it was planned, as one that a computer slept through: its
+    /// marks are new, so the next prune, straight after it, keeps the packs.
+    ///
+    /// One whose computer's clock was set back a day meanwhile dates them by its plan.
+    #[rstest]
+    fn marks_are_dated_at_the_end_of_a_prune(
+        #[values(false, true)] set_back: bool,
+    ) -> RusticResult<()> {
+        let (back, repo) = repo_with_two_unused_packs()?;
         let opts = PruneOptions::default();
         let mut plan = repo.prune_plan(&opts)?;
-        let hours = if set_back { -24 } else { 24 };
-        plan.time = plan.time.saturating_sub(Span::new().hours(hours));
+        let day = Span::new().hours(24);
+        if set_back {
+            plan.time = plan.time.saturating_add(day);
+            plan.clock.began += day;
+            plan.clock.clock += day;
+        } else {
+            plan.time = plan.time.saturating_sub(day);
+        }
         let planned = plan.time.timestamp();
         repo.prune(&opts, plan)?;
         for index in repo.stream_files::<IndexFile>()? {

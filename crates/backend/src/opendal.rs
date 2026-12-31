@@ -35,6 +35,7 @@ use crate::{
 };
 #[cfg(feature = "opendal-dropbox")]
 use crate::{
+    clock_skewed::ClockNotingTransport,
     dropbox::{DropboxSession, SignedTransport},
     missing_folder,
 };
@@ -224,6 +225,29 @@ impl OpenDALBackend {
     ) -> RusticResult<Self> {
         let transport = reqwest_transport(&options)?;
         Self::dropbox_over(transport, session, options)
+    }
+
+    /// Create a new openDAL backend on Dropbox as [`OpenDALBackend::dropbox`]
+    /// does, which notes Dropbox's time on `clock` from each answer that
+    /// gives it.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The sign-in, which backends of one account may share.
+    /// * `options` - Additional options, as for [`OpenDALBackend::dropbox`].
+    /// * `clock` - Where the time each answer gives is noted.
+    ///
+    /// # Errors
+    ///
+    /// * If an option's value cannot be parsed or the client cannot be built.
+    #[cfg(feature = "opendal-dropbox")]
+    pub fn dropbox_with_server_clock(
+        session: Arc<DropboxSession>,
+        options: BTreeMap<String, String>,
+        clock: Arc<ServerClock>,
+    ) -> RusticResult<Self> {
+        let inner = reqwest_transport(&options)?;
+        Self::dropbox_over(ClockNotingTransport { inner, clock }, session, options)
     }
 
     /// The Dropbox backend over any HTTP transport.

@@ -17,8 +17,8 @@ pub struct ServerTime {
 
 /// Holds the server's time of the last answer that gave one.
 ///
-/// A REST or S3 backend built with it notes each answer's `Date`, whatever
-/// the answer's status. Requests run in parallel, and the last answer to
+/// A REST, S3 or Dropbox backend built with it notes each answer's `Date`,
+/// whatever the answer's status. Requests run in parallel, and the last answer to
 /// come decides: each time stands beside this machine's of the same moment,
 /// so every pair is true, and the newest also shows a clock that was set
 /// meanwhile. An answer without a usable `Date` leaves the last one, and so
