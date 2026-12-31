@@ -19,7 +19,7 @@ use itertools::Itertools;
 use jiff::{Span, Unit, ZonedDateTime};
 use log::{info, warn};
 use path_dedot::ParseDot;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
 #[cfg(feature = "clap")]
@@ -327,7 +327,19 @@ pub enum DeleteOption {
     /// This snapshot should be never deleted (remove-protection).
     Never,
     /// Remove this snapshot after the given timestamp, but prevent removing it before.
-    After(ZonedDateTime),
+    ///
+    /// Read by its offset, and written with the zone's name beside it: earlier versions read no
+    /// date without one.
+    After(#[serde(deserialize_with = "deserialize_after")] ZonedDateTime),
+}
+
+/// Reads a deletion date. One that does not say its instant is an error, as the date protects the
+/// snapshot until then.
+fn deserialize_after<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ZonedDateTime, D::Error> {
+    let s = String::deserialize(deserializer)?;
+    RusticTime::parse_exact(&s).map_err(de::Error::custom)
 }
 
 impl DeleteOption {
