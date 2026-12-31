@@ -160,9 +160,10 @@ impl Tree {
             serde_json::from_slice(&data).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Internal,
-                    "Failed to deserialize tree from JSON.",
+                    "Failed to deserialize tree `{tree_id}` from JSON.",
                     err,
                 )
+                .attach_context("tree_id", id.to_string())
                 .ask_report()
             })
         }?;

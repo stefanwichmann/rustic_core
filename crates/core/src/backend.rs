@@ -462,6 +462,68 @@ mock! {
     }
 }
 
+/// A backend that keeps its files in memory.
+#[cfg(test)]
+pub(crate) fn memory_backend() -> MockBackend {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    use crate::{ErrorKind, RusticError};
+
+    type Files = BTreeMap<(&'static str, Id), Bytes>;
+    let files = Arc::new(Mutex::new(Files::new()));
+    let with = |files: &Arc<Mutex<Files>>| {
+        let files = files.clone();
+        move |tpe: FileType, id: &Id| {
+            files
+                .lock()
+                .unwrap()
+                .get(&(tpe.dirname(), *id))
+                .cloned()
+                .ok_or_else(|| {
+                    RusticError::new(ErrorKind::Backend, "`{id}` does not exist.")
+                        .attach_context("id", id.to_string())
+                })
+        }
+    };
+
+    let mut back = MockBackend::new();
+    _ = back.expect_location().return_const("memory");
+    _ = back.expect_create().returning(|| Ok(()));
+    _ = back.expect_read_full().returning(with(&files));
+    let read = with(&files);
+    _ = back
+        .expect_read_partial()
+        .returning(move |tpe, id, _, offset, length| {
+            Ok(read(tpe, id)?.slice(offset as usize..(offset + length) as usize))
+        });
+    let listed = files.clone();
+    _ = back.expect_list_with_size().returning(move |tpe| {
+        Ok(listed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((found, _), _)| *found == tpe.dirname())
+            .map(|((_, id), content)| (*id, u32::try_from(content.len()).unwrap()))
+            .collect())
+    });
+    let written = files.clone();
+    _ = back
+        .expect_write_bytes()
+        .returning(move |tpe, id, _, content| {
+            let content = content.slice().concat().into();
+            _ = written
+                .lock()
+                .unwrap()
+                .insert((tpe.dirname(), *id), content);
+            Ok(())
+        });
+    _ = back.expect_remove().returning(move |tpe, id, _| {
+        _ = files.lock().unwrap().remove(&(tpe.dirname(), *id));
+        Ok(())
+    });
+    back
+}
+
 impl WriteBackend for Arc<dyn WriteBackend> {
     fn create(&self) -> RusticResult<()> {
         self.deref().create()

@@ -8,7 +8,11 @@ use std::{
 };
 
 use crate::{
-    backend::{decrypt::DecryptWriteBackend, node::NodeType},
+    backend::{
+        FileType,
+        decrypt::{DecryptReadBackend, DecryptWriteBackend},
+        node::NodeType,
+    },
     blob::tree::modify::{
         ModifierAction, ModifierChange, NodeAction, TreeAction, TreeModifier, Visitor,
     },
@@ -64,6 +68,8 @@ pub(crate) struct RepairState<'a, I: ReadGlobalIndex> {
     changed: BTreeMap<TreeId, TreeId>,
     unchanged: BTreeSet<TreeId>,
     delete: Vec<SnapshotId>,
+    /// Trees taken for lost because a read failed, which says so only while the backend answers
+    unread: Vec<TreeId>,
 }
 
 impl<'a, I: ReadGlobalIndex> RepairState<'a, I> {
@@ -74,7 +80,48 @@ impl<'a, I: ReadGlobalIndex> RepairState<'a, I> {
             changed: BTreeMap::new(),
             unchanged: BTreeSet::new(),
             delete: Vec::new(),
+            unread: Vec::new(),
         }
+    }
+
+    /// Makes sure that the trees whose read failed are lost, once all snapshots are processed.
+    ///
+    /// A backend that no longer answers, or a repository that is not there, says nothing about a
+    /// tree. The config is asked for, once, as every repository has one and no client removes it.
+    /// Each of the trees is then read again, so that a connection or a volume that was away for a
+    /// while in between costs none. Any other failed read counts as a lost pack: an application
+    /// that can tell it from a pause of the network refuses the read as fatal.
+    ///
+    /// # Errors
+    ///
+    /// * If the backend refuses the request because the command is to end.
+    /// * If the config cannot be listed.
+    /// * If a tree can be read now.
+    fn confirm_unread(&self, be: &impl DecryptReadBackend) -> RusticResult<()> {
+        if self.unread.is_empty() {
+            return Ok(());
+        }
+        if be.list(FileType::Config)?.is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "Trees could not be read, and the repository's config is gone, so the repository is not there. The repair has removed no snapshot.",
+            ));
+        }
+        for id in &self.unread {
+            match Tree::from_backend(be, self.index, *id) {
+                Err(err) if err.is_fatal() => return Err(err),
+                Err(err) if !err.is_undecodable() => {}
+                _ => {
+                    return Err(RusticError::new(
+                        ErrorKind::Backend,
+                        "Tree `{tree_id}` could not be read at first and arrived when read again, so the backend did not answer for a while. The repair has removed no snapshot.",
+                    )
+                    .attach_context("tree_id", id.to_string())
+                    .append_guidance_line("Repair the snapshots again."));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -88,14 +135,33 @@ impl<I: ReadGlobalIndex> Visitor for RepairState<'_, I> {
             ModifierAction::Process(id)
         }
     }
-    fn pre_process_tree(&mut self, tree: RusticResult<Tree>) -> RusticResult<TreeAction> {
-        Ok(tree.map_or_else(
-            |err| {
-                warn!("{}", err.display_log()); // TODO: id in error message
-                TreeAction::ProcessChangedTree(Tree::new())
-            },
-            TreeAction::ProcessUnchangedTree,
-        ))
+    fn pre_process_tree(
+        &mut self,
+        id: TreeId,
+        tree: RusticResult<Tree>,
+    ) -> RusticResult<TreeAction> {
+        // Only a tree that is lost may be replaced by an empty one: the original snapshot goes
+        // afterwards, and a prune then deletes what only that tree names.
+        let err = match tree {
+            Ok(tree) => return Ok(TreeAction::ProcessUnchangedTree(tree)),
+            Err(err) => err,
+        };
+        // the command is to end
+        if err.is_fatal() {
+            return Err(err);
+        }
+        // The tree is whole, as its content has its id, and another program or version may read it.
+        if err.is_undecodable() {
+            return Err(err.append_guidance_line(
+                "The tree is not damaged, but this version cannot read it. The repair stops rather than replace it by an empty one, and has removed no snapshot.",
+            ));
+        }
+        // Neither a tree in no index nor one whose data arrived damaged was failed by the backend.
+        if !err.is_damaged_blob() && self.index.has_tree(&id) {
+            self.unread.push(id);
+        }
+        warn!("tree {id}: {}", err.display_log());
+        Ok(TreeAction::ProcessChangedTree(Tree::new()))
     }
 
     fn process_node(&mut self, _path: &PathBuf, mut node: Node, _id: TreeId) -> NodeAction {
@@ -198,7 +264,17 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
         //     dry_run,
         // )? {
         //     (Changed::None, _) => {
-        match modifier.modify_tree(PathBuf::new(), snap.tree, &mut state)? {
+        let change = modifier
+            .modify_tree(PathBuf::new(), snap.tree, &mut state)
+            .map_err(|err| {
+                if err.is_undecodable() {
+                    err.append_guidance_line("It belongs to snapshot `{snapshot_id}`. Repair with a newer version, or forget that snapshot and repair the others.")
+                        .attach_context("snapshot_id", snap_id.to_string())
+                } else {
+                    err
+                }
+            })?;
+        match change {
             ModifierChange::Unchanged => {
                 info!("snapshot {snap_id} is ok.");
             }
@@ -222,6 +298,8 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
             }
         }
     }
+    // before anything names or replaces a tree
+    state.confirm_unread(be)?;
     modifier.finalize()?;
 
     for snap in repaired {
@@ -246,14 +324,29 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use rstest::rstest;
+
     use super::*;
     use crate::{
-        blob::{BlobType, DataId},
+        Credentials, Id, KeyOptions, RepositoryBackends, RepositoryOptions,
+        backend::{MockBackend, ReadBackend, WriteBackend, memory_backend},
+        blob::{
+            BlobId, BlobType, DataId,
+            packer::{PackSizer, Packer},
+        },
+        commands::config::ConfigOptions,
+        crypto::hasher::hash,
+        error::Severity,
+        index::indexer::Indexer,
         index::{
             GlobalIndex,
             binarysorted::{IndexCollector, IndexType},
         },
-        repofile::indexfile::IndexPack,
+        repofile::{MasterKey, PathList, indexfile::IndexPack},
+        repository::OpenStatus,
     };
 
     #[test]
@@ -314,5 +407,255 @@ mod tests {
             assert_eq!(repaired_node.meta.size, 10);
             node = repaired_node;
         }
+    }
+
+    /// A repository in memory with one snapshot, whose tree holds a folder. `folder` is the
+    /// folder's tree as stored, or `None` for one the repository does not hold.
+    fn repository_with_a_folder(
+        folder: Option<&[u8]>,
+    ) -> RusticResult<(Arc<dyn WriteBackend>, Repository<OpenStatus>, SnapshotFile)> {
+        let back: Arc<dyn WriteBackend> = Arc::new(memory_backend());
+        let (repo, snapshot) = repository_with_folders(back.clone(), &[folder])?;
+        Ok((back, repo, snapshot))
+    }
+
+    /// A repository in `back` with one snapshot, whose tree holds `folders`, each as
+    /// `repository_with_a_folder` takes it.
+    fn repository_with_folders(
+        back: Arc<dyn WriteBackend>,
+        folders: &[Option<&[u8]>],
+    ) -> RusticResult<(Repository<OpenStatus>, SnapshotFile)> {
+        let repo = Repository::new(
+            &RepositoryOptions::default().no_cache(true),
+            &RepositoryBackends::new(back, None),
+        )?
+        .init(
+            &Credentials::Masterkey(MasterKey::new()),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+        let packer = Packer::new(
+            repo.dbe().clone(),
+            BlobType::Tree,
+            indexer.clone(),
+            PackSizer::fixed(1024 * 1024),
+        )?;
+        let mut root = Tree::new();
+        for (number, folder) in folders.iter().enumerate() {
+            let id = folder.map_or_else(Id::random, hash);
+            if let Some(folder) = folder {
+                packer.add(Bytes::copy_from_slice(folder), BlobId::from(id))?;
+            }
+            root.add(Node {
+                name: match number {
+                    0 => "folder".to_string(),
+                    number => format!("folder-{number}"),
+                },
+                node_type: NodeType::Dir,
+                subtree: Some(TreeId::from(id)),
+                ..Default::default()
+            });
+        }
+        let (root, root_id) = root.serialize().unwrap();
+        packer.add(root.into(), BlobId::from(*root_id))?;
+        _ = packer.finalize()?;
+        indexer.write().unwrap().finalize()?;
+
+        let mut snapshot = SnapshotFile {
+            tree: root_id,
+            ..Default::default()
+        };
+        snapshot
+            .paths
+            .set_paths(&PathList::from_string("/folder")?.paths())
+            .unwrap();
+        snapshot.id = repo.dbe().save_file(&snapshot)?.into();
+        Ok((repo, snapshot))
+    }
+
+    /// A tree that arrived whole and is no tree to this version stops the repair, which writes
+    /// nothing and keeps the original.
+    #[rstest]
+    #[case::a_field_of_another_type(br#"{"nodes":[{"name":"a","type":"file","size":"three"}]}"#)]
+    #[case::an_unknown_type(br#"{"nodes":[{"name":"a","type":"whiteout"}]}"#)]
+    #[case::no_json(b"tree")]
+    fn a_tree_that_does_not_decode_stops_the_repair(
+        #[case] folder: &[u8],
+        #[values(true, false)] dry_run: bool,
+    ) -> RusticResult<()> {
+        let (back, repo, snapshot) = repository_with_a_folder(Some(folder))?;
+        let files = |tpe| back.list_with_size(tpe);
+        let types = [FileType::Snapshot, FileType::Index, FileType::Pack];
+        let before = types.map(|tpe| files(tpe).unwrap());
+
+        let repo = repo.to_indexed()?;
+        let err = repo
+            .repair_snapshots(&RepairSnapshotsOptions::default(), vec![snapshot], dry_run)
+            .unwrap_err();
+
+        assert!(
+            err.message()
+                .contains(&TreeId::from(hash(folder)).to_string()),
+            "{err}"
+        );
+        assert_eq!(types.map(|tpe| files(tpe).unwrap()), before);
+        Ok(())
+    }
+
+    /// A tree no pack holds is lost, and is replaced by an empty one in a copy.
+    #[test]
+    fn a_missing_tree_is_replaced_by_an_empty_one() -> RusticResult<()> {
+        let (_, repo, snapshot) = repository_with_a_folder(None)?;
+        let original = snapshot.id;
+        let repo = repo.to_indexed()?;
+        repo.repair_snapshots(&RepairSnapshotsOptions::default(), vec![snapshot], false)?;
+
+        let repo = repo.to_indexed()?;
+        let snapshots = repo.get_all_snapshots()?;
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].original, Some(original));
+        let folder = repo.node_from_path(snapshots[0].tree, "folder".as_ref())?;
+        assert_eq!(repo.get_tree(&folder.subtree.unwrap())?.nodes, []);
+        Ok(())
+    }
+
+    /// What a repair takes for lost with the failure `err` of the read of a tree the index holds or
+    /// not: `None` if it stops there, or whether it has to ask the backend at the end.
+    fn asks_later(err: Box<RusticError>, indexed: bool) -> Option<bool> {
+        let id = TreeId::from(Id::random());
+        let mut collector = IndexCollector::new(IndexType::Full);
+        if indexed {
+            let mut pack = IndexPack::default();
+            pack.add(BlobId::from(*id), BlobType::Tree, 0, 100, None);
+            collector.extend(vec![pack]);
+        }
+        let opts = RepairSnapshotsOptions::default();
+        let index = GlobalIndex::new_from_index(collector.into_index());
+        let mut state = RepairState::new(&opts, &index);
+        match state.pre_process_tree(id, Err(err)) {
+            Ok(TreeAction::ProcessChangedTree(tree)) => {
+                assert_eq!(tree.nodes, []);
+                Some(!state.unread.is_empty())
+            }
+            Ok(TreeAction::ProcessUnchangedTree(_)) => panic!("no tree was read"),
+            Err(_) => None,
+        }
+    }
+
+    /// A read refused as the command is to end stops the repair at once. A failed read is looked
+    /// at again at the end, but not a tree in no index or one that arrived damaged.
+    #[test]
+    fn only_a_failed_read_asks_the_backend_again() {
+        let failed = || RusticError::new(ErrorKind::Backend, "read failed");
+        let damaged =
+            || RusticError::new(ErrorKind::Verification, "damaged").attach_error_code("C004");
+        let refused = failed().attach_severity(Severity::Fatal);
+        assert_eq!(asks_later(refused, true), None);
+        assert_eq!(asks_later(failed(), true), Some(true));
+        assert_eq!(asks_later(failed(), false), Some(false));
+        assert_eq!(asks_later(damaged(), true), Some(false));
+    }
+
+    /// What happened to the pack holding the folders' trees.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Pack {
+        /// Gone, with the repository still there
+        Lost,
+        /// Not read at first, and read later on
+        Away,
+        /// Gone with the whole repository
+        RepositoryGone,
+        /// Gone, and the backend answers nothing any more
+        NoAnswer,
+    }
+
+    /// Fifty folders whose trees were in one pack that cannot be read. They are replaced only if
+    /// the pack is lost, and the config is listed once for all of them.
+    #[rstest]
+    fn trees_that_cannot_be_read_are_replaced_only_if_lost(
+        #[values(Pack::Lost, Pack::Away, Pack::RepositoryGone, Pack::NoAnswer)] pack: Pack,
+    ) -> RusticResult<()> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let files: Arc<dyn WriteBackend> = Arc::new(memory_backend());
+        let failing = Arc::new(AtomicBool::new(false));
+        let configs = Arc::new(AtomicUsize::new(0));
+        let mut back = MockBackend::new();
+        _ = back.expect_location().return_const("memory");
+        _ = back.expect_forget_cached().return_const(false);
+        let inner = files.clone();
+        _ = back.expect_create().returning(move || inner.create());
+        let inner = files.clone();
+        _ = back
+            .expect_read_full()
+            .returning(move |tpe, id| inner.read_full(tpe, id));
+        let (inner, fails, seen) = (
+            files.clone(),
+            failing.clone(),
+            Mutex::new(BTreeSet::<u32>::new()),
+        );
+        _ = back
+            .expect_read_partial()
+            .returning(move |tpe, id, cacheable, offset, length| {
+                // the root is read, and comes last in its pack
+                let folder = length < 1000;
+                if fails.load(Ordering::SeqCst)
+                    && folder
+                    && (pack != Pack::Away || seen.lock().unwrap().insert(offset))
+                {
+                    return Err(RusticError::new(ErrorKind::Backend, "no such file"));
+                }
+                inner.read_partial(tpe, id, cacheable, offset, length)
+            });
+        let (inner, fails, asked) = (files.clone(), failing.clone(), configs.clone());
+        _ = back.expect_list_with_size().returning(move |tpe| {
+            if fails.load(Ordering::SeqCst) && tpe == FileType::Config {
+                _ = asked.fetch_add(1, Ordering::SeqCst);
+                match pack {
+                    Pack::RepositoryGone => return Ok(Vec::new()),
+                    Pack::NoAnswer => {
+                        return Err(RusticError::new(ErrorKind::Backend, "connection refused"));
+                    }
+                    Pack::Lost | Pack::Away => {}
+                }
+            }
+            inner.list_with_size(tpe)
+        });
+        let inner = files.clone();
+        _ = back
+            .expect_write_bytes()
+            .returning(move |tpe, id, cacheable, content| {
+                inner.write_bytes(tpe, id, cacheable, content)
+            });
+        let inner = files.clone();
+        _ = back
+            .expect_remove()
+            .returning(move |tpe, id, cacheable| inner.remove(tpe, id, cacheable));
+
+        let folders: Vec<_> = (0..50)
+            .map(|folder| format!(r#"{{"nodes":[{{"name":"{folder}","type":"file"}}]}}"#))
+            .collect();
+        let folders: Vec<_> = folders
+            .iter()
+            .map(|folder| Some(folder.as_bytes()))
+            .collect();
+        let (repo, snapshot) = repository_with_folders(Arc::new(back), &folders)?;
+        let original = snapshot.id;
+        let repo = repo.to_indexed()?;
+        failing.store(true, Ordering::SeqCst);
+        let result =
+            repo.repair_snapshots(&RepairSnapshotsOptions::default(), vec![snapshot], false);
+
+        assert_eq!(result.is_ok(), pack == Pack::Lost, "{result:?}");
+        assert_eq!(configs.load(Ordering::SeqCst), 1);
+        let snapshots = files.list(FileType::Snapshot)?;
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0] == *original, pack != Pack::Lost);
+        Ok(())
     }
 }

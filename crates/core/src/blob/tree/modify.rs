@@ -50,7 +50,11 @@ pub trait Visitor {
     fn pre_process(&self, _path: &PathBuf, _id: TreeId) -> ModifierAction {
         ModifierAction::Change(ModifierChange::Unchanged)
     }
-    fn pre_process_tree(&mut self, tree: RusticResult<Tree>) -> RusticResult<TreeAction> {
+    fn pre_process_tree(
+        &mut self,
+        _id: TreeId,
+        tree: RusticResult<Tree>,
+    ) -> RusticResult<TreeAction> {
         Ok(TreeAction::ProcessUnchangedTree(tree?))
     }
     fn process_node(&mut self, _path: &PathBuf, node: Node, _id: TreeId) -> NodeAction {
@@ -109,7 +113,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeModifier<'a, BE, I> {
         let tree = match visitor.pre_process(&path, id) {
             ModifierAction::Change(change) => return Ok(change),
             ModifierAction::Process(id) => {
-                match visitor.pre_process_tree(Tree::from_backend(self.be, self.index, id))? {
+                match visitor.pre_process_tree(id, Tree::from_backend(self.be, self.index, id))? {
                     TreeAction::ProcessChangedTree(tree) => {
                         changed = true;
                         tree

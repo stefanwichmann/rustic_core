@@ -372,6 +372,13 @@ impl RusticError {
         self.is_code("C004") || matches!(self.kind, ErrorKind::Cryptography)
     }
 
+    /// Checks if the error says that data arrived whole and is no JSON the engine understands
+    pub(crate) fn is_undecodable(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.is::<serde_json::Error>())
+    }
+
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code("C002")
