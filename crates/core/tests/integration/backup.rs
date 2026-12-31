@@ -9,8 +9,8 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 use rustic_core::{
-    BackupOptions, CommandInput, Grouped, ParentOptions, PathList, SnapshotGroupCriterion,
-    SnapshotOptions, StringList,
+    BackupOptions, CommandInput, Grouped, LocalSourceSaveOptions, ParentOptions, PathList,
+    SnapshotGroupCriterion, SnapshotOptions, StringList, TimeOption,
     repofile::{PackId, SnapshotFile},
 };
 
@@ -457,5 +457,49 @@ fn test_backup_takes_its_parent_from_the_snapshots_given(
     let others = vec![first.clone(), other_group];
     assert_eq!(parents_from(others)?, [first.id], "of the group");
     assert_eq!(parents_from(Vec::new())?, [], "none given");
+    Ok(())
+}
+
+/// A file whose times are whole seconds is read again if it changed right before the parent's
+/// backup, as one changed right after it can have the same times (rustic-swift #927), but not one
+/// dated ahead, which every backup would read. A change time cannot be set, so none is stored here.
+#[rstest]
+#[case::right_before(0, true)]
+#[case::an_hour_before(-3600, false)]
+#[case::an_hour_ahead(3600, false)]
+fn test_a_change_within_a_whole_second_is_stored(
+    set_up_repo: Result<RepoOpen>,
+    #[case] seconds_ahead: i64,
+    #[case] is_read: bool,
+) -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let file = source.path().join("file");
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let save_opts = LocalSourceSaveOptions::default().set_ctime(TimeOption::No);
+    let opts = BackupOptions::default().ignore_save_opts(save_opts);
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
+    let time = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(now.saturating_add_signed(seconds_ahead));
+    let write = |content: &str| -> Result<()> {
+        std::fs::write(&file, content)?;
+        std::fs::File::options()
+            .append(true)
+            .open(&file)?
+            .set_modified(time)?;
+        Ok(())
+    };
+
+    write("content 1")?;
+    let first = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    write("content 2")?;
+    let repo = repo.to_indexed_ids()?;
+    let second = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let summary = second.summary.unwrap();
+    assert_eq!(second.tree != first.tree, is_read);
+    assert_eq!(
+        (summary.files_changed, summary.files_unmodified),
+        if is_read { (1, 0) } else { (0, 1) }
+    );
     Ok(())
 }

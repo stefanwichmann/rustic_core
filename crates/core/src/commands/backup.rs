@@ -1,6 +1,7 @@
 //! `backup` subcommand
 use derive_setters::Setters;
 use itertools::Itertools;
+use jiff::ZonedDateTime;
 use log::info;
 
 use std::path::PathBuf;
@@ -11,7 +12,10 @@ use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
     CommandInput, Excludes, ReadSource,
-    archiver::{Archiver, parent::Parent},
+    archiver::{
+        Archiver,
+        parent::{Parent, ParentRun},
+    },
     backend::{
         childstdout::ChildStdoutSource,
         dry_run::DryRunBackend,
@@ -141,7 +145,7 @@ impl ParentOptions {
 
         let (parent_trees, parent_ids): (Vec<_>, _) = parent
             .into_iter()
-            .map(|parent| (parent.tree, parent.id))
+            .map(|parent| ((parent.tree, ran(&parent)), parent.id))
             .unzip();
 
         (
@@ -154,6 +158,21 @@ impl ParentOptions {
                 self.ignore_inode,
             ),
         )
+    }
+}
+
+/// When the backup that saved `snap` read its source.
+///
+/// A snapshot without a start, as restic before 0.17 saved them, has its own time instead: the
+/// backup's start too, unless the user chose another.
+fn ran(snap: &SnapshotFile) -> ParentRun {
+    let summary = snap.summary.as_ref();
+    let start = summary.and_then(|summary| summary.backup_start.as_ref());
+    let end = summary.and_then(|summary| summary.backup_end.as_ref());
+    ParentRun {
+        start: start.unwrap_or(&snap.time).timestamp(),
+        // an end alone may be another clock's than a time the user chose
+        end: start.and(end).map(ZonedDateTime::timestamp),
     }
 }
 
@@ -374,4 +393,34 @@ pub(crate) fn backup<R: IndexedIds>(
     };
 
     Ok(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repofile::SnapshotSummary;
+
+    #[test]
+    fn a_parents_backup_ran_from_its_start_or_its_snapshots_time() {
+        let time = "2026-07-02T12:00:00+02:00[+02:00]".parse().unwrap();
+        let mut snap = SnapshotFile {
+            time,
+            ..Default::default()
+        };
+        let own_time = ParentRun {
+            start: snap.time.timestamp(),
+            end: None,
+        };
+        let [start, end] = [1, 2].map(|minutes| &snap.time + jiff::Span::new().minutes(minutes));
+        assert_eq!(ran(&snap), own_time);
+        snap.summary = Some(SnapshotSummary {
+            backup_end: Some(end.clone()),
+            ..Default::default()
+        });
+        assert_eq!(ran(&snap), own_time);
+        snap.summary.as_mut().unwrap().backup_start = Some(start.clone());
+        let ran = ran(&snap);
+        assert_eq!(ran.start, start.timestamp());
+        assert_eq!(ran.end, Some(end.timestamp()));
+    }
 }
