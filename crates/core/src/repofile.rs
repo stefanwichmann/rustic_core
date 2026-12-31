@@ -142,9 +142,33 @@ impl RusticTime {
     }
 
     /// Display a `Zoned` in a restic-compatible way, i.e. with offset, but without timezone
+    ///
+    /// The text gives the exact instant, in the form restic writes: `Z` where there is no offset,
+    /// and an offset in whole minutes, as the format has no seconds there.
     #[must_use]
     pub fn to_string(source: &ZonedDateTime) -> String {
-        DateTimePrinter::new().timestamp_with_offset_to_string(&source.timestamp(), source.offset())
+        Self::write(source.timestamp(), source.offset())
+    }
+
+    /// The one writer of times, see [`Self::to_string`].
+    ///
+    /// The offset is rounded to a minute first, and the time of day follows from it. Before
+    /// standard time offsets have seconds, and without this the instant would be off by them. An
+    /// offset restic cannot read, of a day, or with which the year would leave 0000 to 9999, gives
+    /// way to `Z`.
+    fn write(time: Timestamp, offset: Offset) -> String {
+        let seconds = offset.seconds();
+        let minutes = (seconds + 30 * seconds.signum()) / 60;
+        let offset = Offset::from_seconds(minutes * 60).ok().filter(|offset| {
+            minutes != 0
+                && minutes.abs() < 24 * 60
+                && (0..=9999).contains(&offset.to_datetime(time).year())
+        });
+        let printer = DateTimePrinter::new();
+        offset.map_or_else(
+            || printer.timestamp_to_string(&time),
+            |offset| printer.timestamp_with_offset_to_string(&time, offset),
+        )
     }
 }
 
@@ -186,8 +210,7 @@ impl SerializeAs<Timestamp> for RusticTime {
     where
         S: serde::Serializer,
     {
-        let offset = TimeZone::system().to_offset(*source);
-        serializer.collect_str(&source.display_with_offset(offset).to_string())
+        serializer.serialize_str(&Self::write(*source, TimeZone::system().to_offset(*source)))
     }
 }
 
@@ -431,6 +454,112 @@ mod tests {
         assert!(stored::<Timestamp>(text).is_err());
     }
 
+    /// What restic writes for the same time and offset, but where restic would lose the instant.
+    #[rstest]
+    #[case::utc("UTC", NOON, NOON)]
+    #[case::winter_in_britain("Europe/London", "2030-01-02T10:00:00Z", "2030-01-02T10:00:00Z")]
+    #[case::summer_in_britain("Europe/London", NOON, "2030-07-02T11:00:00+01:00")]
+    #[case::berlin("Europe/Berlin", NOON, "2030-07-02T12:00:00+02:00")]
+    #[case::west("America/St_Johns", NOON, "2030-07-02T07:30:00-02:30")]
+    #[case::fraction(
+        "Europe/Berlin",
+        "2030-07-02T10:00:00.123456789Z",
+        "2030-07-02T12:00:00.123456789+02:00"
+    )]
+    #[case::trailing_zeros("UTC", "2030-07-02T10:00:00.120000000Z", "2030-07-02T10:00:00.12Z")]
+    #[case::before_standard_time(
+        "Europe/Berlin",
+        "1890-07-02T12:00:00Z",
+        "1890-07-02T12:53:00+00:53"
+    )]
+    #[case::rounded_up(
+        "America/New_York",
+        "1880-07-02T12:00:00Z",
+        "1880-07-02T07:04:00-04:56"
+    )]
+    #[case::rounded_to_nothing(
+        "Africa/Abidjan",
+        "1900-01-01T00:00:00Z",
+        "1899-12-31T23:44:00-00:16"
+    )]
+    #[case::restics_zero_time("Europe/Berlin", "0001-01-01T00:00:00Z", "0001-01-01T00:53:00+00:53")]
+    #[case::west_in_year_one(
+        "America/New_York",
+        "0001-01-01T00:00:00Z",
+        "0000-12-31T19:04:00-04:56"
+    )]
+    #[case::before_year_zero("America/New_York", "0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z")]
+    #[case::largest(
+        "Asia/Tokyo",
+        "9999-12-30T22:00:00.999999999Z",
+        "9999-12-31T07:00:00.999999999+09:00"
+    )]
+    fn a_time_is_written_as_restic_writes_it(
+        #[case] zone: &str,
+        #[case] instant: &str,
+        #[case] text: &str,
+    ) {
+        let instant: Timestamp = instant.parse().unwrap();
+        let zone = TimeZone::get(zone).unwrap();
+        assert_eq!(RusticTime::write(instant, zone.to_offset(instant)), text);
+        assert_eq!(
+            RusticTime::to_string(&instant.to_zoned_datetime(zone)),
+            text
+        );
+        assert_eq!(stored::<Timestamp>(text).unwrap(), instant);
+    }
+
+    /// In every zone there is, also before its standard time, a written time gives the instant it
+    /// was written for, to earlier versions too, and comes out the same when written again.
+    #[test]
+    fn a_written_time_keeps_its_instant() {
+        let instants: Vec<Timestamp> = [
+            "0000-01-01T00:00:00Z",
+            "0001-01-01T00:00:00Z",
+            "1800-07-02T12:00:00.5Z",
+            "1890-07-02T12:00:00.123456789Z",
+            "1925-01-02T12:00:00Z",
+            "1971-07-02T12:00:00Z",
+            NOON,
+            "9999-12-30T22:00:00.999999999Z",
+        ]
+        .map(|text| text.parse().unwrap())
+        .into();
+        let mut with_seconds = 0;
+        for name in jiff::tz::db().available() {
+            let zone = TimeZone::get(name.as_str()).unwrap();
+            for &instant in &instants {
+                let offset = zone.to_offset(instant);
+                with_seconds += usize::from(offset.seconds() % 60 != 0);
+                let text = RusticTime::write(instant, offset);
+                assert_eq!(
+                    text.parse::<Timestamp>().unwrap(),
+                    instant,
+                    "{name}: {text}"
+                );
+                let read: ZonedDateTime = stored(&text).unwrap();
+                assert_eq!(read.timestamp(), instant, "{name}: {text}");
+                assert_eq!(RusticTime::to_string(&read), text, "{name}");
+                assert!(text.as_bytes()[0].is_ascii_digit(), "{name}: {text}");
+            }
+        }
+        assert!(with_seconds > 100, "{with_seconds}");
+    }
+
+    /// An offset of a day, which restic cannot read, and those that round to one or to none.
+    #[rstest]
+    #[case(24 * 3600, "2030-07-02T10:00:00Z")]
+    #[case(24 * 3600 - 1, "2030-07-02T10:00:00Z")]
+    #[case(24 * 3600 - 60, "2030-07-03T09:59:00+23:59")]
+    #[case(-25 * 3600, "2030-07-02T10:00:00Z")]
+    #[case(29, "2030-07-02T10:00:00Z")]
+    #[case(-29, "2030-07-02T10:00:00Z")]
+    #[case(-30, "2030-07-02T09:59:00-00:01")]
+    fn an_offset_is_written_in_whole_minutes(#[case] offset: i32, #[case] text: &str) {
+        let offset = Offset::from_seconds(offset).unwrap();
+        assert_eq!(RusticTime::write(NOON.parse().unwrap(), offset), text);
+    }
+
     /// A deletion date keeps the form every version reads, which needs a zone in brackets.
     #[test]
     fn a_deletion_date_is_written_as_earlier_versions_read_it() {
@@ -448,9 +577,13 @@ mod tests {
 
         let read_and_written = written(&after("2030-07-02T12:00:00+02:00").unwrap());
         assert_eq!(read_and_written, "2030-07-02T12:00:00+02:00[+02:00]");
+        let utc = written(&after(NOON).unwrap());
+        assert_eq!(utc, "2030-07-02T10:00:00+00:00[UTC]");
         // how earlier versions read it
-        let earlier: ZonedDateTime = read_and_written.parse().unwrap();
-        assert_eq!(earlier.timestamp(), NOON.parse::<Timestamp>().unwrap());
+        for text in [read_and_written, utc] {
+            let earlier: ZonedDateTime = text.parse().unwrap();
+            assert_eq!(earlier.timestamp(), NOON.parse::<Timestamp>().unwrap());
+        }
     }
 
     /// Values another program may store that are no time to the engine. The first is one restic
