@@ -148,6 +148,9 @@ pub trait ReadIndex {
     /// * `id` - The id of the blob
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool;
 
+    /// Get the packs whose blobs [`ReadIndex::has`] finds, so no marked ones
+    fn pack_ids(&self) -> Vec<PackId>;
+
     /// Get a tree from the index
     ///
     /// # Arguments
@@ -339,6 +342,10 @@ impl ReadIndex for GlobalIndex {
 
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.index.has(tpe, id)
+    }
+
+    fn pack_ids(&self) -> Vec<PackId> {
+        self.index.pack_ids()
     }
 }
 

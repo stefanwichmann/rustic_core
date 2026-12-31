@@ -1037,6 +1037,7 @@ mod tests {
         blob::BlobType,
         crypto::aespoly1305::Key,
         index::{IndexEntry, ReadGlobalIndex, ReadIndex},
+        repofile::PackId,
     };
 
     use super::*;
@@ -1074,6 +1075,10 @@ mod tests {
 
         fn has(&self, _tpe: BlobType, _id: &BlobId) -> bool {
             false
+        }
+
+        fn pack_ids(&self) -> Vec<PackId> {
+            Vec::new()
         }
     }
 
@@ -1124,6 +1129,10 @@ mod tests {
 
         fn has(&self, _tpe: BlobType, _id: &BlobId) -> bool {
             false
+        }
+
+        fn pack_ids(&self) -> Vec<PackId> {
+            Vec::new()
         }
     }
 

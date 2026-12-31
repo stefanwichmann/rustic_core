@@ -1,5 +1,6 @@
 pub(crate) mod file_archiver;
 pub(crate) mod parent;
+pub(crate) mod reused_packs;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
@@ -13,8 +14,8 @@ use log::warn;
 use crate::{
     Progress,
     archiver::{
-        file_archiver::FileArchiver, parent::Parent, tree::TreeIterator,
-        tree_archiver::TreeArchiver,
+        file_archiver::FileArchiver, parent::Parent, reused_packs::check_reused_packs,
+        tree::TreeIterator, tree_archiver::TreeArchiver,
     },
     backend::{ReadSource, ReadSourceEntry, decrypt::DecryptFullBackend},
     blob::BlobType,
@@ -125,6 +126,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `backup_path` - The path to the backup.
     /// * `as_path` - The path to archive the backup as.
     /// * `skip_identical_parent` - skip saving of snapshot if tree is identical to parent tree.
+    /// * `dry_run` - whether the backend saves nothing, so that no snapshot is to be checked.
     /// * `p` - The progress bar.
     ///
     /// # Errors
@@ -132,12 +134,15 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * If sending the message to the raw packer fails.
     /// * If the index file could not be serialized.
     /// * If the time is not in the range of `Local::now()`.
+    /// * If data the snapshot needs is gone, see `check_reused_packs`.
+    #[allow(clippy::too_many_arguments)]
     pub fn archive<R>(
         mut self,
         src: &R,
         backup_path: &Path,
         as_path: Option<&PathBuf>,
         skip_identical_parent: bool,
+        dry_run: bool,
         no_scan: bool,
         p: &Progress,
     ) -> RusticResult<SnapshotFile>
@@ -234,10 +239,22 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
 
         self.indexer.write().unwrap().finalize()?;
 
+        let is_saved = !skip_identical_parent || Some(self.snap.tree) != self.parent.tree_id();
+        if is_saved && !dry_run {
+            let indexer = self.indexer.read().unwrap();
+            check_reused_packs(
+                &self.be,
+                &self.index.pack_ids(),
+                indexer.packs(),
+                indexer.saved(),
+                self.snap.tree,
+            )?;
+        }
+
         summary.finalize(&self.snap.time);
         self.snap.summary = Some(summary);
 
-        if !skip_identical_parent || Some(self.snap.tree) != self.parent.tree_id() {
+        if is_saved {
             let id = self.be.save_file(&self.snap)?;
             self.snap.id = id.into();
         }

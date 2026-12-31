@@ -309,6 +309,7 @@ where
         &backup_paths[0],
         as_path.as_ref(),
         opts.parent_opts.skip_if_unchanged,
+        opts.dry_run,
         opts.no_scan,
         &p,
     )

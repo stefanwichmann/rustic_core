@@ -42,6 +42,7 @@ mod integration {
     mod repair_index;
     mod repair_snapshots;
     mod restore;
+    mod reused_packs;
     mod rewrite;
     mod snapshots;
     mod typed_blobs;

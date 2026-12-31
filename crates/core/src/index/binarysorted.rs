@@ -321,6 +321,11 @@ impl ReadIndex for Index {
     fn has(&self, blob_type: BlobType, id: &BlobId) -> bool {
         self.0[blob_type].entries.contains(id)
     }
+
+    fn pack_ids(&self) -> Vec<PackId> {
+        let packs = |tpe| self.0[tpe].packs.iter().copied();
+        packs(BlobType::Tree).chain(packs(BlobType::Data)).collect()
+    }
 }
 
 #[cfg(test)]

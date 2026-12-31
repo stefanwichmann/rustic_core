@@ -131,6 +131,7 @@ pub use jiff;
 
 // rustic_core Public API
 pub use crate::{
+    archiver::reused_packs::ReusedDataGone,
     backend::{
         ALL_FILE_TYPES, BytesList, FileType, ReadBackend, ReadSource, ReadSourceEntry,
         ReadSourceOpen, RepositoryBackends, WriteBackend,

@@ -10,7 +10,10 @@ use crate::{
     backend::decrypt::DecryptWriteBackend,
     blob::{BlobId, BlobType, BlobTypeMap},
     error::RusticResult,
-    repofile::indexfile::{IndexFile, IndexPack},
+    repofile::{
+        indexfile::{IndexFile, IndexId, IndexPack},
+        packfile::PackId,
+    },
 };
 
 pub(super) mod constants {
@@ -41,6 +44,10 @@ where
     /// The ids of the indexed blobs of each type: a data and a tree blob with
     /// one id are two blobs.
     indexed: Option<BlobTypeMap<BTreeSet<BlobId>>>,
+    /// The packs added, if the blobs are kept too.
+    packs: Vec<PackId>,
+    /// The index files saved.
+    saved: Vec<IndexId>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -60,6 +67,8 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             count: 0,
             created: SystemTime::now(),
             indexed: Some(BlobTypeMap::default()),
+            packs: Vec::new(),
+            saved: Vec::new(),
         }
     }
 
@@ -79,6 +88,8 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             count: 0,
             created: SystemTime::now(),
             indexed: None,
+            packs: Vec::new(),
+            saved: Vec::new(),
         }
     }
 
@@ -103,7 +114,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    pub fn finalize(&self) -> RusticResult<()> {
+    pub fn finalize(&mut self) -> RusticResult<()> {
         self.save()
     }
 
@@ -112,9 +123,10 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    pub fn save(&self) -> RusticResult<()> {
+    pub fn save(&mut self) -> RusticResult<()> {
         if !self.file.is_empty() {
-            _ = self.be.save_file(&self.file)?;
+            let id = self.be.save_file(&self.file)?;
+            self.saved.push(IndexId::from(id));
         }
         Ok(())
     }
@@ -135,6 +147,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             for blob in &pack.blobs {
                 _ = indexed[blob.tpe].insert(blob.id);
             }
+            self.packs.push(pack.id);
         }
 
         self.file.add(pack);
@@ -149,6 +162,16 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             self.reset();
         }
         Ok(())
+    }
+
+    /// Returns the packs added, or none for an indexer made with [`Indexer::new_unindexed`].
+    pub fn packs(&self) -> &[PackId] {
+        &self.packs
+    }
+
+    /// Returns the index files saved, which name all packs added once the indexer is finalized.
+    pub fn saved(&self) -> &[IndexId] {
+        &self.saved
     }
 
     /// Returns whether the blob of the given type and id is indexed.
