@@ -38,6 +38,10 @@ const LIST_CONTINUE_PATH: &str = "/2/files/list_folder/continue";
 /// How long before its expiry an access token is replaced.
 const EXPIRY_MARGIN: Duration = Duration::from_mins(2);
 
+/// The longest an access token is used without a new one, whatever its answer says. Dropbox gives
+/// four hours; a number no clock can add would panic.
+const LONGEST_LIFETIME: Duration = Duration::from_hours(24);
+
 /// Why Dropbox refused a request, where the recovery differs.
 ///
 /// The `OpenDAL` backend puts it in the source chain of the error a refused
@@ -264,7 +268,9 @@ impl DropboxSession {
             let mut token = HeaderValue::try_from(format!("Bearer {}", answer.access_token))
                 .map_err(|_| unexpected("Dropbox's access token does not fit a header"))?;
             token.set_sensitive(true);
-            let lifetime = Duration::from_secs(answer.expires_in).saturating_sub(EXPIRY_MARGIN);
+            let lifetime = Duration::from_secs(answer.expires_in)
+                .min(LONGEST_LIFETIME)
+                .saturating_sub(EXPIRY_MARGIN);
             return Ok(Access {
                 token,
                 until: Instant::now() + lifetime,
@@ -537,6 +543,16 @@ pub(crate) mod tests {
         }
         assert_eq!(dropbox.refreshes(), 2);
         assert_eq!(dropbox.requests().len(), 4);
+    }
+
+    #[test]
+    fn a_token_that_claims_to_last_for_ever_is_used() {
+        let (dropbox, session) = (FakeDropbox::new(), session());
+        dropbox.set(|state| state.expires_in = u64::MAX);
+        for _ in 0..2 {
+            assert_eq!(fetched(&dropbox, &session).unwrap().status(), 200);
+        }
+        assert_eq!(dropbox.refreshes(), 1);
     }
 
     #[test]
