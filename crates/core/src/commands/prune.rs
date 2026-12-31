@@ -15,7 +15,7 @@ use enumset::{EnumSet, EnumSetType};
 use itertools::Itertools;
 use jiff::{Span, Timestamp, ZonedDateTime};
 use log::info;
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1141,6 +1141,8 @@ pub(crate) fn prune_repository<S: Open>(
     let prune_time = prune_plan.time.timestamp();
 
     let mut indexer = Indexer::new_unindexed(be.clone());
+    // The marked packs, written last; a new mark has no time yet, see `add_marks`.
+    let mut marks = Vec::new();
     // mark unreferenced packs for deletion
     if !prune_plan.existing_packs.is_empty() {
         if opts.instant_delete {
@@ -1154,11 +1156,11 @@ pub(crate) fn prune_repository<S: Open>(
                 let pack = IndexPack {
                     id,
                     size: Some(size),
-                    time: Some(prune_time),
+                    time: None,
                     blobs: Vec::new(),
                     mark: IndexMarkType::Delete,
                 };
-                indexer.add(pack)?;
+                marks.push(pack);
                 p.inc(1);
             }
             p.finish();
@@ -1166,6 +1168,7 @@ pub(crate) fn prune_repository<S: Open>(
     }
 
     if prune_plan.index_files.is_empty() {
+        add_marks(&mut indexer, marks, prune_time)?;
         indexer.finalize()?;
         info!("nothing to do!");
         return Ok(());
@@ -1202,7 +1205,7 @@ pub(crate) fn prune_repository<S: Open>(
     // process packs and write new index files
     let p = repo.progress_counter("rebuilding index...");
     p.set_length(prune_plan.index_files.len());
-    for mut pack in prune_plan.index_packs {
+    for pack in prune_plan.index_packs {
         // for instant_delete we choose according ToDos
         let pack_to_do = pack.todo_with_instant_delete(opts.instant_delete);
         match pack_to_do {
@@ -1216,48 +1219,45 @@ pub(crate) fn prune_repository<S: Open>(
             PackToDo::Repack => {
                 if opts.instant_delete {
                     delete_pack(&pack);
-                } else {
-                    // mark pack for removal
-                    let mut pack = pack.clone().into_index_pack();
-                    pack.time = Some(prune_time);
-                    pack.mark = IndexMarkType::Delete;
-                    indexer.add(pack)?;
                 }
-                pack.blobs
-                    .retain(|blob| used_ids[blob.tpe].remove(&blob.id).is_some()); // don't save duplicate blobs
+                // The blobs to save, by their place, as the mark needs the whole list.
+                let mut blobs: Vec<_> = (0..pack.blobs.len())
+                    .filter(|place| {
+                        let blob = &pack.blobs[*place];
+                        used_ids[blob.tpe].remove(&blob.id).is_some() // don't save duplicate blobs
+                    })
+                    .collect();
                 // sort blobs to later allow coalescing
-                pack.blobs.sort_unstable();
-                repack_packs.push(pack);
+                blobs.sort_unstable_by_key(|place| pack.blobs[*place]);
+                repack_packs.push((pack, blobs));
             }
             PackToDo::MarkDelete => {
                 // mark pack
                 let mut pack = pack.into_index_pack();
-                pack.time = Some(prune_time);
+                pack.time = None;
                 pack.mark = IndexMarkType::Delete;
-                indexer.add(pack)?;
+                marks.push(pack);
             }
             PackToDo::MarkRecover => {
                 // mark pack
                 let mut pack = pack.into_index_pack();
-                pack.time = Some(prune_time);
+                pack.time = None;
                 pack.mark = IndexMarkType::Recover;
-                indexer.add(pack)?;
+                marks.push(pack);
             }
             PackToDo::KeepMarkedDelete => {
                 // keep pack: add to new index; keep the timestamp.
-                // Note the timestamp shouldn't be None here, however if it is not not set, use the current time to heal the entry!
+                // Note the timestamp shouldn't be None here, however if it is not set, it gets the time of a new mark to heal the entry!
                 let mut pack = pack.into_index_pack();
-                pack.set_time_if_unset(prune_time);
                 pack.mark = IndexMarkType::Delete;
-                indexer.add(pack)?;
+                marks.push(pack);
             }
             PackToDo::KeepMarkedRecover => {
                 // keep pack: add to new index; keep the timestamp.
-                // Note the timestamp shouldn't be None here, however if it is not not set, use the current time to heal the entry!
+                // Note the timestamp shouldn't be None here, however if it is not set, it gets the time of a new mark to heal the entry!
                 let mut pack = pack.into_index_pack();
-                pack.set_time_if_unset(prune_time);
                 pack.mark = IndexMarkType::Recover;
-                indexer.add(pack)?;
+                marks.push(pack);
             }
             PackToDo::Recover => {
                 // recover pack: add to new index in section packs
@@ -1271,12 +1271,10 @@ pub(crate) fn prune_repository<S: Open>(
     }
     p.finish();
 
-    if repack_packs.is_empty() {
-        indexer.finalize()?;
-    } else {
+    let indexer = indexer.into_shared();
+    if !repack_packs.is_empty() {
         let p = repo.progress_bytes("repacking...");
         p.set_length(prune_plan.stats.size_sum().repack - prune_plan.stats.size_sum().repackrm);
-        let indexer = indexer.into_shared();
 
         // Calculate an approximation of sizes after pruning.
         // The size actually is:
@@ -1326,15 +1324,15 @@ pub(crate) fn prune_repository<S: Open>(
             )
             .install(|| {
                 repack_packs
-                    .into_par_iter()
-                    .try_for_each(|pack| -> RusticResult<_> {
+                    .par_iter()
+                    .try_for_each(|(pack, blobs)| -> RusticResult<_> {
                         let repacker = match pack.blob_type {
                             BlobType::Data => &data_repacker,
                             BlobType::Tree => &tree_repacker,
                         };
-                        let blob_chunks: Vec<_> = pack
-                            .blobs
-                            .into_iter()
+                        let blob_chunks: Vec<_> = blobs
+                            .iter()
+                            .map(|place| pack.blobs[*place])
                             .map(|blob| BlobLocations::from_blob_location(blob.location, blob.id))
                             .coalesce(BlobLocations::coalesce)
                             .map(|locations| CopyPackBlobs {
@@ -1356,8 +1354,21 @@ pub(crate) fn prune_repository<S: Open>(
             })?;
         _ = tree_repacker.finalize()?;
         _ = data_repacker.finalize()?;
-        indexer.write().unwrap().finalize()?;
         p.finish();
+    }
+    if !opts.instant_delete {
+        // mark the repacked packs for removal
+        marks.extend(repack_packs.into_iter().map(|(pack, _)| {
+            let mut pack = pack.into_index_pack();
+            pack.time = None;
+            pack.mark = IndexMarkType::Delete;
+            pack
+        }));
+    }
+    {
+        let mut indexer = indexer.write().unwrap();
+        add_marks(&mut indexer, marks, prune_time)?;
+        indexer.finalize()?;
     }
 
     // remove old index files first as they may reference pack files which are removed soon.
@@ -1376,6 +1387,37 @@ pub(crate) fn prune_repository<S: Open>(
         be.delete_list(true, tree_packs_remove.iter(), p)?;
     }
 
+    Ok(())
+}
+
+/// Add the marked packs to the index, each new mark dated now.
+///
+/// Until the old index files are gone, another client may load them and build a backup on the packs
+/// marked here. `keep_marked` has to give that backup time to end, so it must not start with the
+/// plan, which repacking or a sleeping computer can leave hours behind. The marks have to be in the
+/// index before the old files go, or a stop between the two would leave the packs in no index. So
+/// this is the last moment for them. Only writing them and removing the old files follow, and a
+/// client that loads the old index in that time has less than `keep_marked` by as much.
+///
+/// # Arguments
+///
+/// * `indexer` - The indexer to add the packs to
+/// * `marks` - The marked packs, without a time if the mark is new
+/// * `planned` - The time of the plan, which no new mark is dated before
+///
+/// # Errors
+///
+/// * If an index file could not be written
+fn add_marks<BE: DecryptWriteBackend>(
+    indexer: &mut Indexer<BE>,
+    marks: Vec<IndexPack>,
+    planned: Timestamp,
+) -> RusticResult<()> {
+    for mut pack in marks {
+        // the clock can have been set back since
+        pack.set_time_if_unset(Timestamp::now().max(planned));
+        indexer.add(pack)?;
+    }
     Ok(())
 }
 
@@ -1579,9 +1621,20 @@ fn collect_used_node_blobs(nodes: impl IntoIterator<Item = Node>, ids: &mut Used
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use rstest::rstest;
+
     use super::*;
-    use crate::backend::node::Node;
-    use crate::id::Id;
+    use crate::{
+        Credentials, KeyOptions, RepositoryBackends, RepositoryOptions,
+        backend::{WriteBackend, memory_backend, node::Node},
+        blob::packer::Packer,
+        commands::config::ConfigOptions,
+        id::Id,
+        repofile::MasterKey,
+    };
 
     /// The time a test pack was marked, relative to now.
     #[derive(Clone, Copy)]
@@ -1719,6 +1772,67 @@ mod tests {
                 (PackToDo::KeepMarkedDelete, 1)
             );
         }
+    }
+
+    /// A prune that ends a day after it was planned, as one that a computer slept through: its
+    /// marks are new, so the next prune, straight after it, keeps the packs.
+    ///
+    /// One whose computer's clock was set back a day meanwhile dates them by its plan.
+    #[rstest]
+    fn marks_are_dated_at_the_end_of_a_prune(
+        #[values(false, true)] set_back: bool,
+    ) -> RusticResult<()> {
+        let back: Arc<dyn WriteBackend> = Arc::new(memory_backend());
+        let repo = Repository::new(
+            &RepositoryOptions::default().no_cache(true),
+            &RepositoryBackends::new(back.clone(), None),
+        )?
+        .init(
+            &Credentials::Masterkey(MasterKey::new()),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+        // one pack in the index that no snapshot uses, and one in no index
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+        let packer = Packer::new(
+            repo.dbe().clone(),
+            BlobType::Tree,
+            indexer.clone(),
+            PackSizer::fixed(1024),
+        )?;
+        packer.add(Bytes::from_static(b"unused"), BlobId::from(Id::random()))?;
+        _ = packer.finalize()?;
+        indexer.write().unwrap().finalize()?;
+        let unindexed = Id::random();
+        back.write_bytes(FileType::Pack, &unindexed, false, vec![0; 100].into())?;
+
+        let opts = PruneOptions::default();
+        let mut plan = repo.prune_plan(&opts)?;
+        let hours = if set_back { -24 } else { 24 };
+        plan.time = plan.time.saturating_sub(Span::new().hours(hours));
+        let planned = plan.time.timestamp();
+        repo.prune(&opts, plan)?;
+        for index in repo.stream_files::<IndexFile>()? {
+            for pack in index?.1.packs_to_delete {
+                assert!(pack.time >= Some(planned));
+            }
+        }
+
+        let packs = back.list_with_size(FileType::Pack)?;
+        assert_eq!(packs.len(), 2);
+        let plan = repo.prune_plan(&opts)?;
+        assert_eq!(plan.stats.packs_to_delete.keep, 2);
+        assert_eq!(plan.stats.packs_to_delete.remove, 0);
+        repo.prune(&opts, plan)?;
+        assert_eq!(back.list_with_size(FileType::Pack)?, packs);
+
+        // they are due once the wait is over, which has not begun by the clock set back
+        let plan = repo.prune_plan(&opts.keep_marked(Span::new()))?;
+        assert_eq!(
+            plan.stats.packs_to_delete.remove,
+            if set_back { 0 } else { 2 }
+        );
+        Ok(())
     }
 
     #[test]

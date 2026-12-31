@@ -1,17 +1,24 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use std::{fs, path::PathBuf};
 
 use anyhow::Result;
+use bytes::Bytes;
 use bytesize::ByteSize;
-use jiff::Span;
+use jiff::{Span, Timestamp};
 use rstest::rstest;
 
 use rustic_core::repofile::MasterKey;
 use rustic_core::{
-    BackupOptions, CheckOptions, ConfigOptions, Credentials, FileType, Id, KeyOptions, LimitOption,
-    PathList, PruneOptions, ReadBackend, RepairIndexOptions, Repository, RepositoryBackends,
-    RepositoryOptions, WriteBackend,
-    repofile::{Chunker, SnapshotFile},
+    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, FileType, Id,
+    KeyOptions, LimitOption, PathList, PruneOptions, ReadBackend, RepairIndexOptions, Repository,
+    RepositoryBackends, RepositoryOptions, RusticError, RusticResult, WriteBackend,
+    repofile::{Chunker, IndexFile, SnapshotFile},
 };
 use rustic_core::{LocalDestination, LsOptions, RestoreOptions};
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -431,5 +438,135 @@ fn test_restore_snapshot_reusing_blobs_of_packs_marked_in_parallel(
         fs::read(restored)?,
         fs::read(source.0.path().join("0/0/9/3"))?
     );
+    Ok(())
+}
+
+/// A backend that notes when it last took a pack, and refuses to take one more than allowed.
+#[derive(Debug)]
+struct PackWrites {
+    inner: Arc<InMemoryBackend>,
+    allowed: AtomicUsize,
+    last: Mutex<Option<Timestamp>>,
+}
+
+impl ReadBackend for PackWrites {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> RusticResult<Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+}
+
+impl WriteBackend for PackWrites {
+    fn create(&self) -> RusticResult<()> {
+        self.inner.create()
+    }
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        if tpe == FileType::Pack {
+            if self.allowed.load(Ordering::SeqCst) == 0 {
+                return Err(RusticError::new(ErrorKind::Backend, "stopped"));
+            }
+            _ = self.allowed.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        if tpe == FileType::Pack {
+            *self.last.lock().unwrap() = Some(Timestamp::now());
+        }
+        Ok(())
+    }
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// The marks of a prune are dated after it has written its last new pack. One stopped while it
+/// repacks has marked nothing, and leaves a repository that check finds sound.
+#[test]
+fn test_prune_marks_after_repacking() -> Result<()> {
+    let be = Arc::new(PackWrites {
+        inner: Arc::new(InMemoryBackend::new()),
+        allowed: AtomicUsize::new(usize::MAX),
+        last: Mutex::new(None),
+    });
+    // each blob in a pack of its own, so that a prune writes several
+    let config = ConfigOptions::default()
+        .set_treepack_size(ByteSize::b(1))
+        .set_treepack_growfactor(0_u32)
+        .set_datapack_size(ByteSize::b(1))
+        .set_datapack_growfactor(0_u32);
+    let repo = Repository::new(
+        &RepositoryOptions::default().no_cache(true),
+        &RepositoryBackends::new(be.clone(), None),
+    )?
+    .init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &config,
+    )?
+    .to_indexed_ids()?;
+    let source = tempdir()?;
+    write_unique_files(source.path(), "file", 10)?;
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let kept = repo.backup(&BackupOptions::default(), &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed_ids()?;
+    write_unique_files(source.path(), "changed file", 5)?;
+    let gone = repo.backup(&BackupOptions::default(), &paths, SnapshotFile::default())?;
+    repo.delete_snapshots(&[gone.id])?;
+    let repo = repo.drop_index();
+
+    let marks = || -> Result<Vec<_>> {
+        let files: Vec<_> = repo
+            .stream_files::<IndexFile>()?
+            .collect::<RusticResult<_>>()?;
+        Ok(files
+            .into_iter()
+            .flat_map(|(_, index)| index.packs_to_delete)
+            .collect())
+    };
+    let check = || repo.check(CheckOptions::default().read_data(true))?.is_ok();
+    // repacks what the kept snapshot uses, and marks the packs only the other one used
+    let opts = PruneOptions::default()
+        .repack_all(true)
+        .max_repack(LimitOption::Unlimited);
+
+    be.allowed.store(3, Ordering::SeqCst);
+    assert!(repo.prune(&opts, repo.prune_plan(&opts)?).is_err());
+    assert_eq!(marks()?.len(), 0);
+    check()?;
+
+    be.allowed.store(usize::MAX, Ordering::SeqCst);
+    let plan = repo.prune_plan(&opts)?;
+    assert!(plan.stats.packs.repack > 0);
+    repo.prune(&opts, plan)?;
+    let repacked = be.last.lock().unwrap().unwrap();
+    let marks = marks()?;
+    assert!(!marks.is_empty());
+    assert!(marks.iter().all(|pack| pack.time >= Some(repacked)));
+    check()?;
+    assert_eq!(repo.get_all_snapshots()?.len(), 1);
+    assert_eq!(repo.get_all_snapshots()?[0].id, kept.id);
     Ok(())
 }
