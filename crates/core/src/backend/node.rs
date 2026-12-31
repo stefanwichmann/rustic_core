@@ -20,7 +20,7 @@ use serde_with::{
 };
 
 use crate::blob::{DataId, tree::TreeId};
-use crate::repofile::SideTime;
+use crate::repofile::{ReadTime, SideTime};
 
 #[cfg(not(windows))]
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
@@ -239,6 +239,7 @@ impl NodeType {
     u64 => #[serde(default, skip_serializing_if = "is_default")],
 )]
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(from = "StoredMetadata")]
 pub struct Metadata {
     /// Unix file mode
     pub mode: Option<u32>,
@@ -273,6 +274,61 @@ pub struct Metadata {
     /// Extended attributes of the node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extended_attributes: Vec<ExtendedAttribute>,
+    /// Whether the tree gives a modification time that cannot be read, so that `mtime` is `None`
+    /// although one was stored. It is not stored itself.
+    #[serde(skip)]
+    pub mtime_unread: bool,
+}
+
+/// [`Metadata`] as a tree stores it. It differs in what a reader learns of the modification time.
+#[serde_as]
+#[derive(Deserialize)]
+struct StoredMetadata {
+    mode: Option<u32>,
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
+    mtime: ReadTime,
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
+    atime: Option<Timestamp>,
+    #[serde(default)]
+    #[serde_as(as = "SideTime")]
+    ctime: Option<Timestamp>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    user: Option<String>,
+    group: Option<String>,
+    #[serde(default)]
+    inode: u64,
+    #[serde(default)]
+    device_id: u64,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    links: u64,
+    #[serde(default)]
+    extended_attributes: Vec<ExtendedAttribute>,
+}
+
+impl From<StoredMetadata> for Metadata {
+    fn from(stored: StoredMetadata) -> Self {
+        Self {
+            mode: stored.mode,
+            mtime: stored.mtime.time,
+            atime: stored.atime,
+            ctime: stored.ctime,
+            uid: stored.uid,
+            gid: stored.gid,
+            user: stored.user,
+            group: stored.group,
+            inode: stored.inode,
+            device_id: stored.device_id,
+            size: stored.size,
+            links: stored.links,
+            extended_attributes: stored.extended_attributes,
+            mtime_unread: stored.mtime.unread,
+        }
+    }
 }
 
 pub(crate) fn is_default<T: Default + PartialEq>(t: &T) -> bool {

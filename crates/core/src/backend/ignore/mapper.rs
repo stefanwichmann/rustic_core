@@ -127,6 +127,7 @@ impl LocalSourceSaveOptions {
             size,
             links,
             extended_attributes,
+            mtime_unread: false,
         };
 
         let node = self.to_node(&entry, &m, meta)?;

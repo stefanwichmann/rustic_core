@@ -231,13 +231,52 @@ where
     where
         D: Deserializer<'de>,
     {
+        let read: ReadTime<T> = Self::deserialize_as(deserializer)?;
+        Ok(read.time)
+    }
+}
+
+/// A time beside the data as it was read: one its file does not have and one that cannot be read
+/// are both unknown, and `unread` tells them apart.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadTime<T = Timestamp> {
+    /// The time, if it is known.
+    pub(crate) time: Option<T>,
+    /// Whether the file gives a time that cannot be read.
+    pub(crate) unread: bool,
+}
+
+impl<T> Default for ReadTime<T> {
+    fn default() -> Self {
+        Self {
+            time: None,
+            unread: false,
+        }
+    }
+}
+
+impl<'de, T> DeserializeAs<'de, ReadTime<T>> for SideTime
+where
+    RusticTime: for<'a> DeserializeAs<'a, T>,
+{
+    fn deserialize_as<D>(deserializer: D) -> Result<ReadTime<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
         let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(
-            Option::<RusticTime>::deserialize_as(&value).unwrap_or_else(|err| {
+        Ok(match Option::<RusticTime>::deserialize_as(&value) {
+            Ok(time) => ReadTime {
+                time,
+                unread: false,
+            },
+            Err(err) => {
                 warn_of_unread_time(&value.to_string(), &err.to_string());
-                None
-            }),
-        )
+                ReadTime {
+                    time: None,
+                    unread: true,
+                }
+            }
+        })
     }
 }
 
@@ -472,6 +511,35 @@ mod tests {
                 assert_eq!(tree.nodes[0].meta.size, 3);
                 assert_eq!(tree.nodes[1].meta.mtime, Some(NOON.parse().unwrap()));
             }
+        }
+    }
+
+    /// Only a modification time that was stored and cannot be read is told, and nothing of it is
+    /// written.
+    #[test]
+    fn an_unreadable_modification_time_differs_from_none() {
+        let tree = serde_json::json!({ "nodes": [
+            { "name": "a", "type": "file", "mtime": NOON, "atime": NOON, "ctime": NOON },
+        ] });
+        let unread = |field| {
+            read_with_unknown::<Tree>(&tree, "/nodes/0", field)
+                .iter()
+                .map(|tree| tree.nodes[0].meta.mtime_unread)
+                .collect::<Vec<_>>()
+        };
+        // the five values that are no time, null, and no field
+        let expected = [true, true, true, true, true, false, false];
+        assert_eq!(unread("mtime"), expected);
+        assert_eq!(unread("atime"), [false; 7]);
+        assert_eq!(unread("ctime"), [false; 7]);
+
+        let mut soon = tree;
+        soon["nodes"][0]["mtime"] = "soon".into();
+        let node = &serde_json::from_value::<Tree>(soon).unwrap().nodes[0];
+        let written = serde_json::to_value(node).unwrap();
+        assert!(node.meta.mtime_unread);
+        for field in ["mtime", "mtime_unread"] {
+            assert!(written.get(field).is_none(), "{written}");
         }
     }
 
