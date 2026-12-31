@@ -24,7 +24,13 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::missing_folder::SnapshotsFolderMissing;
+use rustic_core::FileType;
+
 const TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
+
+/// Where a listing's first page is asked for.
+const LIST_PATH: &str = "/2/files/list_folder";
 
 /// Where a listing's later pages are asked for.
 const LIST_CONTINUE_PATH: &str = "/2/files/list_folder/continue";
@@ -299,14 +305,40 @@ fn unexpected(message: &str) -> opendal::Error {
 /// the pages before are not all of it: that fails the listing. The failure
 /// is permanent, since a retry begun anew could find no folder and return an
 /// empty listing for one that had files.
+///
+/// A first page "not found" for the snapshots folder fails too, where the
+/// backend requires that folder (see
+/// [`REQUIRE_SNAPSHOTS_FOLDER`](crate::missing_folder::REQUIRE_SNAPSHOTS_FOLDER)).
 pub(crate) struct SignedTransport<T> {
     transport: T,
     session: Arc<DropboxSession>,
+    require_snapshots_folder: bool,
+}
+
+/// Whether `request` asks for the first page of the snapshots' listing.
+fn lists_snapshots(request: &Request<Buffer>) -> bool {
+    #[derive(Deserialize)]
+    struct ListFolder {
+        path: String,
+    }
+    request.uri().path() == LIST_PATH
+        && serde_json::from_slice::<ListFolder>(&request.body().to_bytes()).is_ok_and(|listed| {
+            let folder = listed.path.trim_end_matches('/').rsplit('/').next();
+            folder == Some(FileType::Snapshot.dirname())
+        })
 }
 
 impl<T> SignedTransport<T> {
-    pub(crate) const fn new(transport: T, session: Arc<DropboxSession>) -> Self {
-        Self { transport, session }
+    pub(crate) const fn new(
+        transport: T,
+        session: Arc<DropboxSession>,
+        require_snapshots_folder: bool,
+    ) -> Self {
+        Self {
+            transport,
+            session,
+            require_snapshots_folder,
+        }
     }
 }
 
@@ -314,6 +346,7 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
     async fn fetch(&self, mut request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         *request.uri_mut() = self.session.addressed(request.uri())?;
         let continues_listing = request.uri().path() == LIST_CONTINUE_PATH;
+        let needs_folder = self.require_snapshots_folder && lists_snapshots(&request);
         let mut refused = None;
         loop {
             let token = self
@@ -329,7 +362,8 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
                 refused = Some(token);
                 continue;
             }
-            let ends_listing = continues_listing && response.status() == StatusCode::NOT_FOUND;
+            let ends_listing =
+                (continues_listing || needs_folder) && response.status() == StatusCode::NOT_FOUND;
             if !may_refuse(response.status()) && !ends_listing {
                 return Ok(response);
             }
@@ -340,8 +374,18 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
             {
                 return Err(refusal.into_error());
             }
-            if continues_listing && is_not_found(parts.status, &body.to_bytes()) {
-                return Err(DropboxRefusal::ListingIncomplete.into_error());
+            if (continues_listing || needs_folder) && is_not_found(parts.status, &body.to_bytes()) {
+                return Err(if continues_listing {
+                    DropboxRefusal::ListingIncomplete.into_error()
+                } else {
+                    // Permanent, and not `NotFound`, which `OpenDAL` ends a
+                    // listing on without an error.
+                    opendal::Error::new(
+                        opendal::ErrorKind::Unexpected,
+                        "Dropbox found no folder to list",
+                    )
+                    .set_source(SnapshotsFolderMissing)
+                });
             }
             let body = HttpBody::new(stream::iter([Ok(body)]), None);
             return Ok(Response::from_parts(parts, body));
@@ -381,6 +425,11 @@ pub(crate) mod tests {
 
         fn set(&self, change: impl FnOnce(&mut State)) {
             change(&mut self.0.lock().unwrap());
+        }
+
+        /// Answers every request but a token's with `status` and `body`.
+        pub(crate) fn answer(&self, status: u16, body: &'static str) {
+            self.set(|state| state.answer = (status, None, body));
         }
 
         /// The paths requested, with the bodies.
@@ -452,7 +501,7 @@ pub(crate) mod tests {
         session: &Arc<DropboxSession>,
         url: &str,
     ) -> opendal::Result<Response<HttpBody>> {
-        let transport = SignedTransport::new(dropbox.clone(), session.clone());
+        let transport = SignedTransport::new(dropbox.clone(), session.clone(), false);
         let request = Request::post(url).body(Buffer::from("pack")).unwrap();
         tokio::runtime::Builder::new_current_thread()
             .build()

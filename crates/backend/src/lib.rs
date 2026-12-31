@@ -58,6 +58,8 @@ This crate exposes a few features for controlling dependency usage:
 pub mod choose;
 /// Local backend for Rustic.
 pub mod local;
+/// The typed failure of a listing whose snapshots folder is missing.
+pub mod missing_folder;
 /// Utility functions for the backend.
 pub mod util;
 
