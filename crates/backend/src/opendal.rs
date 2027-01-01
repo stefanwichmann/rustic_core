@@ -37,7 +37,7 @@ use crate::{
 use crate::{
     clock_skewed::ClockNotingTransport,
     dropbox::{DropboxSession, SignedTransport},
-    missing_folder,
+    missing_folder::RequiredFolders,
 };
 
 mod constants {
@@ -213,7 +213,8 @@ impl OpenDALBackend {
     ///   Dropbox's own only `root` is read. `require-snapshots-folder` set
     ///   to `true` fails the listing of the snapshots where their folder is
     ///   missing, see
-    ///   [`REQUIRE_SNAPSHOTS_FOLDER`](crate::missing_folder::REQUIRE_SNAPSHOTS_FOLDER).
+    ///   [`REQUIRE_SNAPSHOTS_FOLDER`](crate::missing_folder::REQUIRE_SNAPSHOTS_FOLDER),
+    ///   and `require-data-folder` does so for the packs.
     ///
     /// # Errors
     ///
@@ -262,7 +263,7 @@ impl OpenDALBackend {
         }
         // `OpenDAL` requires a token, which the transport replaces.
         _ = options.insert("access_token".to_string(), "set-by-the-session".to_string());
-        let required = missing_folder::is_required(&options);
+        let required = RequiredFolders::of(&options);
         let transport = HttpTransporter::new(SignedTransport::new(transport, session, required));
         Self::with_http_transport("dropbox", options, transport)
     }
@@ -970,27 +971,35 @@ mod tests {
         Ok(())
     }
 
-    /// Only the snapshots' own folder, and only where the option asks.
+    /// Only the folder an option names, and only where the option asks.
     #[cfg(feature = "opendal-dropbox")]
     #[rstest]
     #[case(409, r#"{"error_summary":"path/not_found/."}"#)]
     #[case(404, "")]
-    fn a_missing_dropbox_snapshots_folder_fails_its_listing_where_it_is_required(
+    fn a_missing_dropbox_folder_fails_its_listing_where_it_is_required(
         #[case] status: u16,
         #[case] body: &'static str,
-        #[values("/repo", "/", "/snapshots")] root: &str,
+        #[values("/repo", "/", "/snapshots", "/data")] root: &str,
+        #[values(FileType::Snapshot, FileType::Pack)] required_type: FileType,
     ) {
         use crate::{
             dropbox::tests::{FakeDropbox, session},
-            missing_folder::{REQUIRE_SNAPSHOTS_FOLDER, SnapshotsFolderMissing},
+            missing_folder::{
+                DataFolderMissing, REQUIRE_DATA_FOLDER, REQUIRE_SNAPSHOTS_FOLDER,
+                SnapshotsFolderMissing,
+            },
         };
 
         opendal::init_default_registry();
         let dropbox = FakeDropbox::new();
+        let option = match required_type {
+            FileType::Pack => REQUIRE_DATA_FOLDER,
+            _ => REQUIRE_SNAPSHOTS_FOLDER,
+        };
         let over = |required: Option<&str>| {
             let mut options = BTreeMap::from([("root".to_string(), root.to_string())]);
             if let Some(value) = required {
-                _ = options.insert(REQUIRE_SNAPSHOTS_FOLDER.to_string(), value.to_string());
+                _ = options.insert(option.to_string(), value.to_string());
             }
             OpenDALBackend::dropbox_over(dropbox.clone(), session(), options).unwrap()
         };
@@ -998,24 +1007,32 @@ mod tests {
         dropbox.answer(status, body);
 
         for result in [
-            required.list(FileType::Snapshot).map(|_| ()),
-            required.list_with_size(FileType::Snapshot).map(|_| ()),
+            required.list(required_type).map(|_| ()),
+            required.list_with_size(required_type).map(|_| ()),
         ] {
             let error = result.unwrap_err();
             let error = error.source().unwrap().downcast_ref::<opendal::Error>();
             let missing = error.unwrap().source().unwrap();
-            assert!(missing.is::<SnapshotsFolderMissing>());
+            assert!(match required_type {
+                FileType::Pack => missing.is::<DataFolderMissing>(),
+                _ => missing.is::<SnapshotsFolderMissing>(),
+            });
         }
-        for tpe in [FileType::Index, FileType::Key, FileType::Pack] {
-            assert!(required.list(tpe).unwrap().is_empty());
+        for tpe in [
+            FileType::Index,
+            FileType::Key,
+            FileType::Pack,
+            FileType::Snapshot,
+        ] {
+            assert!(tpe == required_type || required.list(tpe).unwrap().is_empty());
         }
         for backend in [over(Some("false")), over(None)] {
-            assert!(backend.list(FileType::Snapshot).unwrap().is_empty());
+            assert!(backend.list(required_type).unwrap().is_empty());
         }
 
         let empty = r#"{"entries":[],"cursor":"c","has_more":false}"#;
         dropbox.answer(200, empty);
-        assert!(required.list(FileType::Snapshot).unwrap().is_empty());
+        assert!(required.list(required_type).unwrap().is_empty());
     }
 
     /// Dropbox refuses 256 folders created at once, and needs none of them.

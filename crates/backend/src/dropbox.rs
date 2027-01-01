@@ -24,7 +24,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::missing_folder::SnapshotsFolderMissing;
+use crate::missing_folder::{DataFolderMissing, RequiredFolders, SnapshotsFolderMissing};
 use rustic_core::FileType;
 
 const TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
@@ -312,38 +312,42 @@ fn unexpected(message: &str) -> opendal::Error {
 /// is permanent, since a retry begun anew could find no folder and return an
 /// empty listing for one that had files.
 ///
-/// A first page "not found" for the snapshots folder fails too, where the
-/// backend requires that folder (see
-/// [`REQUIRE_SNAPSHOTS_FOLDER`](crate::missing_folder::REQUIRE_SNAPSHOTS_FOLDER)).
+/// A first page "not found" for the snapshots or the data folder fails too,
+/// where the backend requires that folder (see
+/// [`missing_folder`](crate::missing_folder)).
 pub(crate) struct SignedTransport<T> {
     transport: T,
     session: Arc<DropboxSession>,
-    require_snapshots_folder: bool,
+    required_folders: RequiredFolders,
 }
 
-/// Whether `request` asks for the first page of the snapshots' listing.
-fn lists_snapshots(request: &Request<Buffer>) -> bool {
+/// The type of the files whose listing `request` asks the first page of, where
+/// a backend may require their folder.
+fn lists_first(request: &Request<Buffer>) -> Option<FileType> {
     #[derive(Deserialize)]
     struct ListFolder {
         path: String,
     }
-    request.uri().path() == LIST_PATH
-        && serde_json::from_slice::<ListFolder>(&request.body().to_bytes()).is_ok_and(|listed| {
-            let folder = listed.path.trim_end_matches('/').rsplit('/').next();
-            folder == Some(FileType::Snapshot.dirname())
-        })
+    if request.uri().path() != LIST_PATH {
+        return None;
+    }
+    let listed = serde_json::from_slice::<ListFolder>(&request.body().to_bytes()).ok()?;
+    let folder = listed.path.trim_end_matches('/').rsplit('/').next()?;
+    [FileType::Snapshot, FileType::Pack]
+        .into_iter()
+        .find(|tpe| tpe.dirname() == folder)
 }
 
 impl<T> SignedTransport<T> {
     pub(crate) const fn new(
         transport: T,
         session: Arc<DropboxSession>,
-        require_snapshots_folder: bool,
+        required_folders: RequiredFolders,
     ) -> Self {
         Self {
             transport,
             session,
-            require_snapshots_folder,
+            required_folders,
         }
     }
 }
@@ -352,7 +356,8 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
     async fn fetch(&self, mut request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         *request.uri_mut() = self.session.addressed(request.uri())?;
         let continues_listing = request.uri().path() == LIST_CONTINUE_PATH;
-        let needs_folder = self.require_snapshots_folder && lists_snapshots(&request);
+        let needed_folder = lists_first(&request).filter(|tpe| self.required_folders.has(*tpe));
+        let needs_folder = needed_folder.is_some();
         let mut refused = None;
         loop {
             let token = self
@@ -386,11 +391,11 @@ impl<T: HttpTransport> HttpTransport for SignedTransport<T> {
                 } else {
                     // Permanent, and not `NotFound`, which `OpenDAL` ends a
                     // listing on without an error.
-                    opendal::Error::new(
-                        opendal::ErrorKind::Unexpected,
-                        "Dropbox found no folder to list",
-                    )
-                    .set_source(SnapshotsFolderMissing)
+                    let missing = unexpected("Dropbox found no folder to list");
+                    match needed_folder {
+                        Some(FileType::Pack) => missing.set_source(DataFolderMissing),
+                        _ => missing.set_source(SnapshotsFolderMissing),
+                    }
                 });
             }
             let body = HttpBody::new(stream::iter([Ok(body)]), None);
@@ -507,7 +512,8 @@ pub(crate) mod tests {
         session: &Arc<DropboxSession>,
         url: &str,
     ) -> opendal::Result<Response<HttpBody>> {
-        let transport = SignedTransport::new(dropbox.clone(), session.clone(), false);
+        let transport =
+            SignedTransport::new(dropbox.clone(), session.clone(), RequiredFolders::default());
         let request = Request::post(url).body(Buffer::from("pack")).unwrap();
         tokio::runtime::Builder::new_current_thread()
             .build()

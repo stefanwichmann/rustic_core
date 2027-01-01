@@ -16,7 +16,7 @@ use rustic_core::{
     RusticResult, WriteBackend,
 };
 
-use crate::missing_folder::{self, REQUIRE_SNAPSHOTS_FOLDER, SnapshotsFolderMissing};
+use crate::missing_folder::{DataFolderMissing, RequiredFolders, SnapshotsFolderMissing};
 
 /// One entry of a folder's listing: `None` where it is not there, as a
 /// missing folder or a file removed since the folder was read, and the
@@ -81,9 +81,8 @@ pub struct LocalBackend {
     post_create_command: Option<String>,
     /// The command to call after a file was deleted.
     post_delete_command: Option<String>,
-    /// Whether the listing of the snapshots fails where their folder is
-    /// missing.
-    require_snapshots_folder: bool,
+    /// The folders whose listing fails where they are missing.
+    required_folders: RequiredFolders,
 }
 
 impl LocalBackend {
@@ -104,7 +103,8 @@ impl LocalBackend {
     /// * `post-delete-command` - The command to call after a file was deleted.
     /// * `require-snapshots-folder` - `true` to fail the listing of the
     ///   snapshots where their folder is missing, see
-    ///   [`REQUIRE_SNAPSHOTS_FOLDER`].
+    ///   [`REQUIRE_SNAPSHOTS_FOLDER`](crate::missing_folder::REQUIRE_SNAPSHOTS_FOLDER).
+    /// * `require-data-folder` - `true` to do so for the packs.
     pub fn new(
         path: impl AsRef<str>,
         options: impl IntoIterator<Item = (String, String)>,
@@ -112,7 +112,7 @@ impl LocalBackend {
         let path = path.as_ref().into();
         let mut post_create_command = None;
         let mut post_delete_command = None;
-        let mut require_snapshots_folder = false;
+        let mut required_folders = RequiredFolders::default();
         for (option, value) in options {
             match option.as_str() {
                 "post-create-command" => {
@@ -121,9 +121,7 @@ impl LocalBackend {
                 "post-delete-command" => {
                     post_delete_command = Some(value);
                 }
-                REQUIRE_SNAPSHOTS_FOLDER => {
-                    require_snapshots_folder = missing_folder::is_set(&value);
-                }
+                opt if required_folders.set(opt, &value) => {}
                 opt => {
                     warn!("Option {opt} is not supported! Ignoring it.");
                 }
@@ -134,12 +132,12 @@ impl LocalBackend {
             path,
             post_create_command,
             post_delete_command,
-            require_snapshots_folder,
+            required_folders,
         })
     }
 
     /// One entry of the walk that lists `tpe`, as [`listed`] reads it, but
-    /// for a missing snapshots folder the backend was told to refuse.
+    /// for a missing folder the backend was told to refuse.
     fn walked(
         &self,
         entry: Result<DirEntry, walkdir::Error>,
@@ -152,16 +150,15 @@ impl LocalBackend {
                     .io_error()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
         };
-        if self.require_snapshots_folder
-            && tpe == FileType::Snapshot
-            && entry.as_ref().is_err_and(is_missing)
-        {
-            return Some(Err(RusticError::with_source(
-                ErrorKind::Backend,
-                "Listing `{type}` failed.",
-                SnapshotsFolderMissing,
-            )
-            .attach_context("type", tpe.to_string())));
+        if self.required_folders.has(tpe) && entry.as_ref().is_err_and(is_missing) {
+            let failed = |missing: Box<dyn std::error::Error + Send + Sync>| {
+                RusticError::with_source(ErrorKind::Backend, "Listing `{type}` failed.", missing)
+                    .attach_context("type", tpe.to_string())
+            };
+            return Some(Err(match tpe {
+                FileType::Pack => failed(DataFolderMissing.into()),
+                _ => failed(SnapshotsFolderMissing.into()),
+            }));
         }
         listed(entry, tpe)
     }
@@ -855,50 +852,59 @@ mod tests {
         assert_eq!(hooks_ran, "createdeletecreate");
     }
 
-    /// Only the snapshots' own folder, and only where the option asks: every
+    /// Only the folder an option names, and only where the option asks: every
     /// other missing folder has no files, and neither has an empty one.
     #[test]
-    fn a_missing_snapshots_folder_fails_its_listing_where_it_is_required() {
-        use crate::missing_folder::{REQUIRE_SNAPSHOTS_FOLDER, SnapshotsFolderMissing};
+    fn a_missing_folder_fails_its_listing_where_it_is_required() {
+        use crate::missing_folder::{
+            DataFolderMissing, REQUIRE_DATA_FOLDER, REQUIRE_SNAPSHOTS_FOLDER,
+            SnapshotsFolderMissing,
+        };
         use rustic_core::ReadBackend;
         use std::error::Error as _;
-        let repo = env::temp_dir().join(format!(
-            "rustic-local-backend-snapshots-folder-{}",
-            process::id()
-        ));
-        let _ = fs::remove_dir_all(&repo);
-        fs::create_dir(&repo).unwrap();
-        let path = repo.to_string_lossy().into_owned();
-        let requiring = |value: &str| {
-            let option = (REQUIRE_SNAPSHOTS_FOLDER.to_string(), value.to_string());
-            LocalBackend::new(&path, [option]).unwrap()
-        };
-        let (required, not_required) = (requiring("true"), requiring("false"));
-        let plain = LocalBackend::new(&path, []).unwrap();
-
-        for result in [
-            required.list(FileType::Snapshot).map(|_| ()),
-            required.list_with_size(FileType::Snapshot).map(|_| ()),
+        for (option, required_type) in [
+            (REQUIRE_SNAPSHOTS_FOLDER, FileType::Snapshot),
+            (REQUIRE_DATA_FOLDER, FileType::Pack),
         ] {
-            let error = result.unwrap_err();
-            assert!(error.source().unwrap().is::<SnapshotsFolderMissing>());
-        }
-        for tpe in [FileType::Index, FileType::Key, FileType::Pack] {
-            assert!(required.list(tpe).unwrap().is_empty());
-        }
-        for backend in [&not_required, &plain] {
-            assert!(backend.list(FileType::Snapshot).unwrap().is_empty());
-        }
+            let repo =
+                env::temp_dir().join(format!("rustic-local-backend-{option}-{}", process::id()));
+            let _ = fs::remove_dir_all(&repo);
+            fs::create_dir(&repo).unwrap();
+            let path = repo.to_string_lossy().into_owned();
+            let requiring = |value: &str| {
+                LocalBackend::new(&path, [(option.to_string(), value.to_string())]).unwrap()
+            };
+            let (required, not_required) = (requiring("true"), requiring("false"));
+            let plain = LocalBackend::new(&path, []).unwrap();
 
-        required.create().unwrap();
-        assert!(required.list(FileType::Snapshot).unwrap().is_empty());
-        assert!(
-            required
-                .list_with_size(FileType::Snapshot)
-                .unwrap()
-                .is_empty()
-        );
-        fs::remove_dir_all(&repo).unwrap();
+            for result in [
+                required.list(required_type).map(|_| ()),
+                required.list_with_size(required_type).map(|_| ()),
+            ] {
+                let error = result.unwrap_err();
+                let missing = error.source().unwrap();
+                assert!(match required_type {
+                    FileType::Pack => missing.is::<DataFolderMissing>(),
+                    _ => missing.is::<SnapshotsFolderMissing>(),
+                });
+            }
+            for tpe in [
+                FileType::Index,
+                FileType::Key,
+                FileType::Pack,
+                FileType::Snapshot,
+            ] {
+                assert!(tpe == required_type || required.list(tpe).unwrap().is_empty());
+            }
+            for backend in [&not_required, &plain] {
+                assert!(backend.list(required_type).unwrap().is_empty());
+            }
+
+            required.create().unwrap();
+            assert!(required.list(required_type).unwrap().is_empty());
+            assert!(required.list_with_size(required_type).unwrap().is_empty());
+            fs::remove_dir_all(&repo).unwrap();
+        }
     }
 
     #[test]
