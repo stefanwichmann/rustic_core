@@ -514,8 +514,16 @@ pub(crate) fn set_metadata(
             .set_user_group(path, &node.meta)
             .unwrap_or_else(|err| failed(MetadataStep::Ownership, &err, "setting User/Group")),
     }
-    dest.set_permission(path, node)
-        .unwrap_or_else(|err| failed(MetadataStep::Permissions, &err, "chmod"));
+    let set_permission = || {
+        dest.set_permission(path, node)
+            .unwrap_or_else(|err| failed(MetadataStep::Permissions, &err, "chmod"));
+    };
+    // macOS refuses an extended attribute on an entry its owner may not write, so the mode that
+    // denies it comes after them, and one that grants it before, as the entry may deny it yet.
+    let read_only = node.meta.mode.is_some_and(|mode| mode & 0o200 == 0);
+    if !read_only {
+        set_permission();
+    }
     dest.set_extended_attributes(path, &node.meta.extended_attributes)
         .unwrap_or_else(|err| {
             failed(
@@ -524,6 +532,9 @@ pub(crate) fn set_metadata(
                 "setting extended attributes",
             );
         });
+    if read_only {
+        set_permission();
+    }
     dest.set_times(path, &node.meta)
         .unwrap_or_else(|err| failed(MetadataStep::Times, &err, "setting file times"));
 }
