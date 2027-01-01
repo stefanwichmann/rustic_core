@@ -232,7 +232,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         })?;
 
         let stats = self.file_archiver.finalize()?;
-        let (id, mut summary) = self.tree_archiver.finalize(self.parent.tree_id())?;
+        let (id, mut summary) = self.tree_archiver.finalize()?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
         self.snap.tree = id;

@@ -78,7 +78,8 @@ pub(crate) fn rewrite_snapshots_and_trees<S: IndexedFull>(
                 let mut snap_summary = sn.summary.clone().unwrap_or_default();
                 snap_summary.total_files_processed = summary.files;
                 snap_summary.total_bytes_processed = summary.size;
-                snap_summary.total_dirs_processed = summary.dirs;
+                // without the root, as in a backup's summary
+                snap_summary.total_dirs_processed = summary.dirs - 1;
                 changed |= sn.summary.is_none_or(|sum| sum != snap_summary);
                 sn.summary = Some(snap_summary);
             }

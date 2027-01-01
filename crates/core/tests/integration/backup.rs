@@ -503,3 +503,66 @@ fn test_a_change_within_a_whole_second_is_stored(
     );
     Ok(())
 }
+
+/// A summary counts files and folders as restic does: no link or special file counts as a file or
+/// adds to the bytes, and the snapshot's root is no folder (rustic-swift #945). The expected
+/// numbers are those of restic 0.20.0.
+#[cfg(unix)]
+#[rstest]
+fn test_backup_counts_as_restic_does(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let source = tempfile::tempdir()?;
+    let at = |name: &str| source.path().join(name);
+    std::fs::create_dir(at("folder"))?;
+    std::fs::write(at("file"), "hello\n")?;
+    symlink("file", at("link"))?;
+    symlink("nowhere", at("folder/link"))?;
+    let made = std::process::Command::new("mkfifo")
+        .arg(at("fifo"))
+        .status()?;
+    assert!(made.success(), "mkfifo");
+
+    let mut repo = Some(set_up_repo?);
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let opts = BackupOptions::default().as_path(PathBuf::from("/a/b"));
+    let mut counts = || -> Result<_> {
+        let indexed = repo.take().unwrap().to_indexed_ids()?;
+        let snap = indexed.backup(&opts, &paths, SnapshotFile::default())?;
+        repo = Some(indexed.drop_index());
+        let s = snap.summary.unwrap();
+        Ok((
+            [s.files_new, s.files_changed, s.files_unmodified],
+            [s.dirs_new, s.dirs_changed, s.dirs_unmodified],
+            [
+                s.total_files_processed,
+                s.total_bytes_processed,
+                s.total_dirs_processed,
+            ],
+        ))
+    };
+
+    assert_eq!(counts()?, ([1, 0, 0], [3, 0, 0], [1, 6, 3]), "first");
+    assert_eq!(counts()?, ([0, 0, 1], [0, 0, 3], [1, 6, 3]), "unchanged");
+    std::fs::remove_file(at("link"))?;
+    symlink("folder", at("link"))?;
+    assert_eq!(
+        counts()?,
+        ([0, 0, 1], [0, 2, 1], [1, 6, 3]),
+        "a link changed"
+    );
+    std::fs::write(at("file"), "hello you\n")?;
+    assert_eq!(
+        counts()?,
+        ([0, 1, 0], [0, 2, 1], [1, 10, 3]),
+        "a file changed"
+    );
+    std::fs::remove_file(at("file"))?;
+    symlink("fifo", at("file"))?;
+    assert_eq!(
+        counts()?,
+        ([0, 0, 0], [0, 2, 1], [0, 0, 3]),
+        "a file became a link"
+    );
+    Ok(())
+}

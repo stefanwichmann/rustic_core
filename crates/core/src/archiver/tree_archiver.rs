@@ -104,7 +104,8 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
 
                 // save tree
                 trace!("finishing {}", path.display());
-                let id = self.backup_tree(&path, &parent)?;
+                let (id, dirsize) = self.backup_tree(&path)?;
+                self.count_tree(&path, id, dirsize, &parent);
                 node.subtree = Some(id);
 
                 // go back to parent dir
@@ -120,12 +121,18 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
 
     /// Adds the given file to the tree.
     ///
+    /// Only a regular file counts in the summary, as in restic. A link or a special file does not.
+    ///
     /// # Arguments
     ///
     /// * `path` - The path of the file.
     /// * `node` - The node of the file.
     /// * `parent` - The parent result of the file.
     fn add_file(&mut self, path: &Path, node: Node, parent: &ParentResult<()>, size: u64) {
+        if !node.is_file() {
+            self.tree.add(node);
+            return;
+        }
         let filename = path.join(node.name());
         match parent {
             ParentResult::Matched(()) => {
@@ -151,7 +158,6 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
     /// # Arguments
     ///
     /// * `path` - The path of the tree.
-    /// * `parent` - The parent result of the tree.
     ///
     /// # Errors
     ///
@@ -159,8 +165,8 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
     ///
     /// # Returns
     ///
-    /// The id of the tree.
-    fn backup_tree(&mut self, path: &Path, parent: &ParentResult<TreeId>) -> RusticResult<TreeId> {
+    /// The id of the tree and its size.
+    fn backup_tree(&mut self, path: &Path) -> RusticResult<(TreeId, u64)> {
         let (chunk, id) = self.tree.serialize().map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
@@ -171,15 +177,30 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
             .ask_report()
         })?;
         let dirsize = chunk.len() as u64;
+
+        // The parent's tree is reused, but it is written again when the index lacks it, e.g.
+        // after its pack was lost and the index repaired.
+        if !self.index.has_tree(&id) {
+            self.tree_packer.add(chunk.into(), id.into())?;
+        }
+        Ok((id, dirsize))
+    }
+
+    /// Counts the given tree in the summary.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the tree.
+    /// * `id` - The id of the tree.
+    /// * `dirsize` - The size of the tree.
+    /// * `parent` - The parent result of the tree.
+    fn count_tree(&mut self, path: &Path, id: TreeId, dirsize: u64, parent: &ParentResult<TreeId>) {
         let dirsize_bytes = ByteSize(dirsize).display().iec().to_string();
 
         self.summary.total_dirs_processed += 1;
         self.summary.total_dirsize_processed += dirsize;
         match parent {
             ParentResult::Matched(p_id) if id == *p_id => {
-                // The parent's tree is reused, but it is written again below
-                // when the index lacks it, e.g. after its pack was lost and
-                // the index repaired.
                 debug!("unchanged tree: {}", path.display());
                 self.summary.dirs_unmodified += 1;
             }
@@ -193,18 +214,11 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
                 self.summary.dirs_changed += 1;
             }
         }
-
-        if !self.index.has_tree(&id) {
-            self.tree_packer.add(chunk.into(), id.into())?;
-        }
-        Ok(id)
     }
 
     /// Finalizes the tree archiver.
     ///
-    /// # Arguments
-    ///
-    /// * `parent_tree` - The parent tree.
+    /// The root tree is no folder of the source, so the summary does not count it, as in restic.
     ///
     /// # Errors
     ///
@@ -217,12 +231,8 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
     /// # Panics
     ///
     /// * If the channel of the tree packer is not dropped.
-    pub(crate) fn finalize(
-        mut self,
-        parent_tree: Option<TreeId>,
-    ) -> RusticResult<(TreeId, SnapshotSummary)> {
-        let parent = parent_tree.map_or(ParentResult::NotFound, ParentResult::Matched);
-        let id = self.backup_tree(&PathBuf::new(), &parent)?;
+    pub(crate) fn finalize(mut self) -> RusticResult<(TreeId, SnapshotSummary)> {
+        let (id, _) = self.backup_tree(&PathBuf::new())?;
         let stats = self.tree_packer.finalize()?;
         stats.apply(&mut self.summary, BlobType::Tree);
 
