@@ -65,22 +65,20 @@ impl IndexEntry {
             Ok(data)
         };
         match read() {
-            // A blob that fails to read from a cached pack may be the cached copy's
+            // A blob that arrives damaged from a cached pack may be the cached copy's
             // damage: the copy is dropped and the blob read from the backend once, as
             // restic's `LoadBlob` forgets a cached pack and reads again.
-            // A refused read is neither repeated nor told of, as no read failed.
+            // A read the backend failed or refused is not repeated, as the cache had no part in it.
             Err(err)
-                if cacheable && !err.is_fatal() && be.forget_cached(FileType::Pack, &self.pack) =>
+                if cacheable
+                    && err.is_damaged_blob()
+                    && be.forget_cached(FileType::Pack, &self.pack) =>
             {
                 warn!(
                     "reading blob {id} from cached pack {} failed, reading it from the backend: {}",
                     self.pack,
                     err.display_log()
                 );
-                // the second read takes its place, and fails with an error of its own
-                if !err.is_damaged_blob() {
-                    be.passed_failed_read(FileType::Pack, &self.pack);
-                }
                 read()
             }
             result => result,
@@ -492,18 +490,13 @@ mod tests {
     }
 
     #[test]
-    fn a_read_repeated_past_the_cache_tells_of_the_failure_it_repeats() {
+    fn a_read_the_backend_failed_is_not_repeated_past_the_cache() {
         let mut back = MockBackend::new();
+        // the mock panics on a call it does not expect, so on `forget_cached` too
         let _ = back
             .expect_read_partial()
-            .times(2)
-            .returning(|_, _, _, _, _| Err(RusticError::new(ErrorKind::Backend, "missing")));
-        let _ = back.expect_forget_cached().times(1).returning(|_, _| true);
-        // the second failure is the one returned
-        let _ = back
-            .expect_passed_failed_read()
             .times(1)
-            .returning(|_, _| ());
+            .returning(|_, _, _, _, _| Err(RusticError::new(ErrorKind::Backend, "missing")));
         let be = DecryptBackend::new(
             Arc::new(ConcurrencyBackend::new_with_default(back)),
             Key::new(),

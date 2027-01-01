@@ -47,8 +47,8 @@ pub struct CachedBackend {
     /// we need some locking to prevent parallel write access on cache files
     #[debug(skip)]
     lock_pool: Arc<LockPool<Id>>,
-    /// Cached files which a listing found outdated, but which could not be removed. They are
-    /// read from the backend.
+    /// Cached files which a listing found outdated or a reader damaged, but which could not be
+    /// removed. They are read from the backend.
     stuck: Arc<RwLock<HashSet<Id>>>,
 }
 
@@ -250,23 +250,25 @@ impl ReadBackend for CachedBackend {
     }
 
     /// Removes the cached copy of the given file, so the next read takes it
-    /// from the backend and caches it again, and says whether there was one.
+    /// from the backend and caches it again. A copy already gone counts as
+    /// forgotten, as another reader of it may have been first, and one that
+    /// cannot be removed is no longer read.
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         let _guard = self.lock_pool.blocking_lock(*id);
-        if !self.cache.path(tpe, id).exists() {
-            return false;
+        if let Err(err) = self.cache.remove(tpe, id) {
+            warn!(
+                "Error in cache backend removing {tpe:?},{id}: {}",
+                err.display_log()
+            );
+            _ = self
+                .stuck
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(*id);
         }
-        match self.cache.remove(tpe, id) {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(
-                    "Error in cache backend removing {tpe:?},{id}: {}",
-                    err.display_log()
-                );
-                false
-            }
-        }
+        true
     }
+
     fn needs_warm_up(&self) -> bool {
         self.be.needs_warm_up()
     }
@@ -884,6 +886,66 @@ mod tests {
         // a file written after the listing is read from the cache
         be.write_bytes(tpe, &new.0, true, new.1.clone().into())?;
         assert_eq!(be.read_full(tpe, &new.0)?, new.1);
+        Ok(())
+    }
+
+    /// Two readers read a damaged cached pack before either forgets it. Both are told to read
+    /// again, and the second forgets the copy the first one's read may have cached anew.
+    #[test]
+    fn a_cached_copy_another_reader_forgot_counts_as_forgotten() -> RusticResult<()> {
+        use crate::{backend::MockBackend, crypto::hasher::hash};
+
+        let (tpe, id, sound) = (FileType::Pack, hash(b"sound"), Bytes::from_static(b"sound"));
+        let temp = tempdir().unwrap();
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        let damaged = Bytes::from_static(b"wrong");
+        cache.write_bytes(tpe, &id, &damaged.clone().into())?;
+        let mut back = MockBackend::new();
+        let content = sound.clone();
+        _ = back
+            .expect_read_full()
+            .times(1)
+            .returning(move |_, _| Ok(content.clone()));
+        let be = CachedBackend::new_cache(Arc::new(back), cache.clone());
+
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, damaged);
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, damaged);
+        assert!(be.forget_cached(tpe, &id));
+        assert!(be.forget_cached(tpe, &id), "the copy is already gone");
+
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, sound);
+        assert_eq!(cache.read_full(tpe, &id)?, Some(sound));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_cached_copy_that_cannot_be_removed_is_read_from_the_backend() -> RusticResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{backend::MockBackend, crypto::hasher::hash};
+
+        let (tpe, id, sound) = (FileType::Pack, hash(b"sound"), Bytes::from_static(b"sound"));
+        let temp = tempdir().unwrap();
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        cache.write_bytes(tpe, &id, &Bytes::from_static(b"wrong").into())?;
+        let mut back = MockBackend::new();
+        let content = sound.clone();
+        _ = back
+            .expect_read_partial()
+            .times(1)
+            .returning(move |_, _, _, _, _| Ok(content.clone()));
+        let be = CachedBackend::new_cache(Arc::new(back), cache.clone());
+
+        let dir = cache.dir(tpe, &id);
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let forgotten = be.forget_cached(tpe, &id);
+        mode(0o755);
+
+        assert!(forgotten);
+        assert!(cache.path(tpe, &id).exists(), "the copy stayed");
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, sound);
         Ok(())
     }
 }
