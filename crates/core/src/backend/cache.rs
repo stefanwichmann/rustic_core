@@ -1,9 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
 };
 
 #[cfg(windows)]
@@ -47,6 +47,9 @@ pub struct CachedBackend {
     /// we need some locking to prevent parallel write access on cache files
     #[debug(skip)]
     lock_pool: Arc<LockPool<Id>>,
+    /// Cached files which a listing found outdated, but which could not be removed. They are
+    /// read from the backend.
+    stuck: Arc<RwLock<HashSet<Id>>>,
 }
 
 impl CachedBackend {
@@ -64,7 +67,16 @@ impl CachedBackend {
             be,
             cache,
             lock_pool,
+            stuck: Arc::default(),
         })
+    }
+
+    /// Whether the given file is cached, but must not be read from the cache.
+    fn is_stuck(&self, id: &Id) -> bool {
+        self.stuck
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 }
 
@@ -90,13 +102,19 @@ impl ReadBackend for CachedBackend {
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         let list = self.be.list_with_size(tpe)?;
 
-        if tpe.is_cacheable()
-            && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
-        {
-            warn!(
-                "Error in cache backend removing files {tpe:?}: {}",
-                err.display_log()
-            );
+        if tpe.is_cacheable() {
+            match self.cache.remove_not_in_list(tpe, &list) {
+                Ok(stuck) if stuck.is_empty() => {}
+                Ok(stuck) => self
+                    .stuck
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(stuck),
+                Err(err) => warn!(
+                    "Error in cache backend removing files {tpe:?}: {}",
+                    err.display_log()
+                ),
+            }
         }
 
         Ok(list)
@@ -117,7 +135,7 @@ impl ReadBackend for CachedBackend {
     ///
     /// The data read.
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        if tpe.is_cacheable() {
+        if tpe.is_cacheable() && !self.is_stuck(id) {
             let guard = self.lock_pool.blocking_lock(*id);
             if self.cache.path(tpe, id).exists() {
                 // early drop the lock guard, so we can read the cache in parallel.
@@ -183,7 +201,7 @@ impl ReadBackend for CachedBackend {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        if cacheable || tpe.is_cacheable() {
+        if (cacheable || tpe.is_cacheable()) && !self.is_stuck(id) {
             let guard = self.lock_pool.blocking_lock(*id);
             if self.cache.path(tpe, id).exists() {
                 // early drop the lock guard, so we can read the cache in parallel.
@@ -484,7 +502,9 @@ impl Cache {
         Ok(walker.collect())
     }
 
-    /// Removes all files from the cache that are not in the given list.
+    /// Removes all files from the cache that are not in the given list, or not with that size.
+    ///
+    /// A file that cannot be removed does not keep the others from being removed.
     ///
     /// # Arguments
     ///
@@ -494,22 +514,34 @@ impl Cache {
     /// # Errors
     ///
     /// * If the cache directory could not be read.
-    pub fn remove_not_in_list(&self, tpe: FileType, list: &Vec<(Id, u32)>) -> RusticResult<()> {
+    ///
+    /// # Returns
+    ///
+    /// The ids of the files that should have been removed, but could not.
+    pub fn remove_not_in_list(
+        &self,
+        tpe: FileType,
+        list: &Vec<(Id, u32)>,
+    ) -> RusticResult<Vec<Id>> {
         let mut list_cache = self.list_with_size(tpe)?;
-        // remove present files from the cache list
+        // keep the files which are in the list with the same size
         for (id, size) in list {
-            if let Some(cached_size) = list_cache.remove(id)
-                && &cached_size != size
-            {
-                // remove cache files with non-matching size
-                self.remove(tpe, id)?;
+            if list_cache.get(id) == Some(size) {
+                _ = list_cache.remove(id);
             }
         }
-        // remove all remaining (i.e. not present in repo) cache files
-        for id in list_cache.keys() {
-            self.remove(tpe, id)?;
+        // remove all remaining cache files
+        let mut stuck = Vec::new();
+        for id in list_cache.into_keys() {
+            if let Err(err) = self.remove(tpe, &id) {
+                warn!(
+                    "Error in cache backend removing {tpe:?},{id}: {}",
+                    err.display_log()
+                );
+                stuck.push(id);
+            }
         }
-        Ok(())
+        Ok(stuck)
     }
 
     /// Reads full data of the given file.
@@ -682,7 +714,8 @@ impl Cache {
         Ok(())
     }
 
-    /// Removes the given file.
+    /// Removes the given file. One that is already gone counts as removed, as another process
+    /// may share the cache.
     ///
     /// # Arguments
     ///
@@ -695,18 +728,17 @@ impl Cache {
     pub fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         trace!("cache writing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
-        fs::remove_file(&filename).map_err(|err| {
-            RusticError::with_source(
+        match fs::remove_file(&filename) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to remove file at `{path}`",
                 err,
             )
             .attach_context("path", filename.display().to_string())
             .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-        })?;
-
-        Ok(())
+            .attach_context("id", id.to_string())),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -796,6 +828,62 @@ mod tests {
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
         assert_eq!(leftovers, [id.to_hex().as_str()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_file_already_gone_counts_as_removed() -> RusticResult<()> {
+        let temp = tempdir().unwrap();
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        cache.remove(FileType::Snapshot, &Id::random())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_file_that_cannot_be_removed_is_read_from_the_backend() -> RusticResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{backend::MockBackend, crypto::hasher::hash};
+
+        let tpe = FileType::Snapshot;
+        let temp = tempdir().unwrap();
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        let files: Vec<(Id, Bytes)> = (0..20u8)
+            .map(|n| (hash(&[n]), Bytes::from(vec![n])))
+            .collect();
+        for (id, data) in &files {
+            cache.write_bytes(tpe, id, &data.clone().into())?;
+        }
+        let (stuck, data) = files[0].clone();
+        let new = (hash(b"new"), Bytes::from_static(b"new"));
+
+        // the listing names no file, as where another client removed them, or where it lags
+        // behind; the backend still holds the stuck one, and a read of another fails the test
+        let mut back = MockBackend::new();
+        _ = back.expect_list_with_size().returning(|_| Ok(Vec::new()));
+        _ = back.expect_write_bytes().returning(|_, _, _, _| Ok(()));
+        let content = data.clone();
+        _ = back
+            .expect_read_full()
+            .withf(move |_, id| *id == stuck)
+            .times(1)
+            .returning(move |_, _| Ok(content.clone()));
+        let be = CachedBackend::new_cache(Arc::new(back), cache.clone());
+
+        let dir = cache.dir(tpe, &stuck);
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let listed = be.list_with_size(tpe);
+        mode(0o755);
+        assert!(listed?.is_empty());
+
+        let left: Vec<_> = cache.list_with_size(tpe)?.into_keys().collect();
+        assert_eq!(left, [stuck], "the others are removed all the same");
+        assert_eq!(be.read_full(tpe, &stuck)?, data);
+
+        // a file written after the listing is read from the cache
+        be.write_bytes(tpe, &new.0, true, new.1.clone().into())?;
+        assert_eq!(be.read_full(tpe, &new.0)?, new.1);
         Ok(())
     }
 }
