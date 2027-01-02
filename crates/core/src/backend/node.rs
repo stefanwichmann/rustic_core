@@ -346,6 +346,29 @@ pub struct ExtendedAttribute {
     pub value: Option<Vec<u8>>,
 }
 
+/// Name of the extended attribute under which macOS shows a file's resource fork
+#[cfg(target_os = "macos")]
+const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+/// Get the value of the extended attribute `name` of `path`, or `None` if there is none
+///
+/// For a resource fork longer than the buffer, macOS fills the buffer and reports success
+/// instead of `ERANGE`, so `xattr::get` returns only what fits its first buffer of 4096
+/// bytes. Such a fork is read from the file it is shown as.
+///
+/// # Errors
+///
+/// * If the extended attribute could not be read
+#[cfg(not(any(windows, target_os = "openbsd")))]
+pub(crate) fn get_xattr(path: &Path, name: impl AsRef<OsStr>) -> std::io::Result<Option<Vec<u8>>> {
+    let value = xattr::get(path, &name)?;
+    #[cfg(target_os = "macos")]
+    if name.as_ref() == RESOURCE_FORK && value.as_ref().is_some_and(|value| value.len() >= 4096) {
+        return std::fs::read(path.join("..namedfork/rsrc")).map(Some);
+    }
+    Ok(value)
+}
+
 impl Node {
     /// Create a new [`Node`] with the given name, type and metadata
     ///

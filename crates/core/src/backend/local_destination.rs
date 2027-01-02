@@ -30,6 +30,8 @@ use same_file::is_same_file;
 use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
 #[cfg(not(windows))]
 use crate::backend::node::NodeType;
+#[cfg(not(any(windows, target_os = "openbsd")))]
+use crate::backend::node::get_xattr;
 use crate::{
     backend::node::{ExtendedAttribute, Metadata, Node},
     error::{ErrorKind, RusticError, RusticResult},
@@ -735,7 +737,7 @@ impl LocalDestination {
             ) {
                 Some((index, ExtendedAttribute { name, value })) => {
                     done[index] = true;
-                    let differs = match xattr::get(&filename, name) {
+                    let differs = match get_xattr(&filename, name) {
                         Ok(curr_value) => value != &curr_value,
                         Err(err) => {
                             failed(LocalDestinationErrorKind::GettingXattrFailed {

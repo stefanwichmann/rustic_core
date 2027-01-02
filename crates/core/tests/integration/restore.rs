@@ -517,3 +517,31 @@ fn test_restore_sets_extended_attributes_of_read_only_entries(
     created?;
     changed
 }
+
+#[rstest]
+#[cfg(target_os = "macos")]
+fn restore_gives_back_a_long_resource_fork_whole(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    const FORK: &str = "..namedfork/rsrc";
+    let whole: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
+
+    let src = tempdir()?;
+    fs::write(src.path().join("file"), "contents")?;
+    fs::write(src.path().join("file").join(FORK), &whole)?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let dir = tempdir()?;
+    let fork = dir.path().join("file").join(FORK);
+    restore_into(&repo, "latest:test", dir.path())?;
+    assert!(fs::read(&fork)? == whole, "created");
+
+    let mut changed = whole.clone();
+    changed[2_000_000] ^= 1;
+    fs::write(&fork, changed)?;
+    restore_into(&repo, "latest:test", dir.path())?;
+    assert!(fs::read(&fork)? == whole, "changed past its start");
+    Ok(())
+}

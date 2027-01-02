@@ -19,6 +19,8 @@ use crate::backend::{
     },
 };
 
+#[cfg(not(any(windows, target_os = "openbsd")))]
+use crate::backend::node::get_xattr;
 #[cfg(not(windows))]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -211,7 +213,7 @@ impl LocalSourceSaveOptions {
             .map(|name| {
                 Ok(ExtendedAttribute {
                     name: name.to_string_lossy().to_string(),
-                    value: xattr::get(path, name).map_err(|err| IgnoreErrorKind::ErrorXattr {
+                    value: get_xattr(path, name).map_err(|err| IgnoreErrorKind::ErrorXattr {
                         path: path.to_path_buf(),
                         source: err,
                     })?,
