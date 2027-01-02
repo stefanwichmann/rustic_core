@@ -30,6 +30,8 @@ use same_file::is_same_file;
 use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
 #[cfg(not(windows))]
 use crate::backend::node::NodeType;
+#[cfg(target_os = "macos")]
+use crate::backend::node::RESOURCE_FORK;
 #[cfg(not(any(windows, target_os = "openbsd")))]
 use crate::backend::node::get_xattr;
 use crate::{
@@ -748,6 +750,20 @@ impl LocalDestination {
                             true
                         }
                     };
+                    // Setting a resource fork writes over the one there and leaves
+                    // what is longer, so the old one goes first.
+                    #[cfg(target_os = "macos")]
+                    if differs
+                        && name == RESOURCE_FORK
+                        && let Err(err) = xattr::remove(&filename, name)
+                    {
+                        failed(LocalDestinationErrorKind::SettingXattrFailed {
+                            name: name.clone(),
+                            filename: filename.clone(),
+                            source: err,
+                        });
+                        continue;
+                    }
                     if differs && let Err(err) = set(name, value) {
                         failed(err);
                     }
@@ -1223,6 +1239,29 @@ mod tests {
             xattr::get(temp.path().join("file"), "user.after")?,
             Some(b"kept".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn set_extended_attributes_leaves_no_tail_of_a_longer_resource_fork()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let fork = temp.path().join("file/..namedfork/rsrc");
+        fs::write(temp.path().join("file"), "restored")?;
+        fs::write(&fork, vec![b'o'; 300_000])?;
+        for length in [10_000, 300] {
+            let value = vec![b'n'; length];
+            let attribute = ExtendedAttribute {
+                name: "com.apple.ResourceFork".to_string(),
+                value: Some(value.clone()),
+            };
+
+            dest.set_extended_attributes("file", &[attribute])?;
+
+            assert!(fs::read(&fork)? == value, "{length}");
+        }
         Ok(())
     }
 

@@ -348,7 +348,7 @@ pub struct ExtendedAttribute {
 
 /// Name of the extended attribute under which macOS shows a file's resource fork
 #[cfg(target_os = "macos")]
-const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+pub(crate) const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 
 /// Get the value of the extended attribute `name` of `path`, or `None` if there is none
 ///
